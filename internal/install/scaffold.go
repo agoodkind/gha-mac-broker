@@ -5,15 +5,14 @@ import (
 	"crypto/rand"
 	_ "embed"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
+
+	"goodkind.io/gha-mac-broker/internal/webhookcidrs"
 )
 
 // exampleConfig is the committed config template scaffolded on first install.
@@ -28,16 +27,10 @@ const (
 	configFileMode = 0o600
 	// secretFileMode is the mode for generated secret files.
 	secretFileMode = 0o600
-	// dataFileMode is the mode for the non-secret CIDR list.
-	dataFileMode = 0o600
 	// secretBytes is the number of random bytes per generated secret.
 	secretBytes = 32
-	// httpTimeout bounds the GitHub API calls the installer makes.
-	httpTimeout = 30 * time.Second
 	// placeholderHome is the literal home prefix in the example config.
 	placeholderHome = "/Users/you"
-	// githubMetaURL returns GitHub's published webhook source ranges.
-	githubMetaURL = "https://api.github.com/meta"
 )
 
 // ensureConfigDir creates the config directory at mode 0700 when absent. An
@@ -121,14 +114,9 @@ func ensureSecret(ctx context.Context, path string) error {
 	return nil
 }
 
-// metaResponse is the subset of GitHub's /meta response the installer reads.
-type metaResponse struct {
-	Hooks []string `json:"hooks"`
-}
-
 // ensureWebhookCIDRs fetches GitHub's webhook source ranges and writes them one
-// per line. The file is optional, so any failure is logged at Warn and the
-// install continues.
+// per line as a startup cache. The broker refreshes ranges from GitHub's /meta
+// API at runtime, so any failure here is logged at Warn and install continues.
 func ensureWebhookCIDRs(ctx context.Context, dir string) {
 	path := filepath.Join(dir, "github-webhook-cidrs.txt")
 	_, statErr := os.Stat(path)
@@ -149,14 +137,13 @@ func ensureWebhookCIDRs(ctx context.Context, dir string) {
 		return
 	}
 
-	cidrs, err := fetchMetaHooks(ctx)
+	cidrs, _, err := webhookcidrs.Fetch(ctx, nil, webhookcidrs.DefaultMetaURL)
 	if err != nil {
 		slog.WarnContext(ctx, "fetch github webhook CIDRs failed; continuing", "err", err)
 		return
 	}
 
-	content := strings.Join(cidrs, "\n") + "\n"
-	if err := os.WriteFile(path, []byte(content), dataFileMode); err != nil {
+	if err := webhookcidrs.WriteCache(path, cidrs); err != nil {
 		slog.WarnContext(
 			ctx,
 			"write github webhook CIDRs failed; continuing",
@@ -170,42 +157,4 @@ func ensureWebhookCIDRs(ctx context.Context, dir string) {
 	}
 
 	slog.InfoContext(ctx, "wrote github webhook CIDRs", "path", path, "count", len(cidrs))
-}
-
-// fetchMetaHooks fetches the .hooks[] CIDR list from GitHub's /meta endpoint.
-func fetchMetaHooks(ctx context.Context) ([]string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, githubMetaURL, nil)
-	if err != nil {
-		slog.ErrorContext(ctx, "build meta request failed", "err", err)
-		return nil, fmt.Errorf("install: build meta request: %w", err)
-	}
-
-	client := &http.Client{Timeout: httpTimeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		slog.ErrorContext(ctx, "fetch meta failed", "err", err)
-		return nil, fmt.Errorf("install: fetch meta: %w", err)
-	}
-
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		slog.ErrorContext(
-			ctx,
-			"meta status not ok",
-			"err",
-			fmt.Errorf("status %d", resp.StatusCode),
-			"status",
-			resp.StatusCode,
-		)
-
-		return nil, fmt.Errorf("install: meta status %d", resp.StatusCode)
-	}
-
-	var meta metaResponse
-	if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
-		slog.ErrorContext(ctx, "decode meta failed", "err", err)
-		return nil, fmt.Errorf("install: decode meta: %w", err)
-	}
-
-	return meta.Hooks, nil
 }
