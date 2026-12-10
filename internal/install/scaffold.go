@@ -29,7 +29,7 @@ const (
 	// secretFileMode is the mode for generated secret files.
 	secretFileMode = 0o600
 	// dataFileMode is the mode for the non-secret CIDR list.
-	dataFileMode = 0o644
+	dataFileMode = 0o600
 	// secretBytes is the number of random bytes per generated secret.
 	secretBytes = 32
 	// httpTimeout bounds the GitHub API calls the installer makes.

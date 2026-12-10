@@ -140,7 +140,18 @@ func runProcessGroup(ctx context.Context, cmd *exec.Cmd) error {
 		_ = syscall.Kill(-pgid, syscall.SIGTERM)
 		leaderExited := false
 		select {
-		case <-waitErr:
+		case err := <-waitErr:
+			if err != nil {
+				slog.DebugContext(
+					ctx,
+					"tart process exited after SIGTERM",
+					"err",
+					err,
+					"pgid",
+					pgid,
+				)
+			}
+
 			leaderExited = true
 		case <-time.After(killGrace):
 		}
@@ -148,7 +159,16 @@ func runProcessGroup(ctx context.Context, cmd *exec.Cmd) error {
 		// Sweep any group member that ignored SIGTERM, then reap the leader.
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		if !leaderExited {
-			<-waitErr
+			if err := <-waitErr; err != nil {
+				slog.DebugContext(
+					ctx,
+					"tart process exited after SIGKILL",
+					"err",
+					err,
+					"pgid",
+					pgid,
+				)
+			}
 		}
 
 		return fmt.Errorf("tart: bounded run: %w", ctx.Err())

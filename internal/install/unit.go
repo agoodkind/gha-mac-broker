@@ -32,7 +32,7 @@ const (
 	// unitDirMode is the mode for service-unit parent directories.
 	unitDirMode = 0o755
 	// unitFileMode is the mode for the written service unit.
-	unitFileMode = 0o644
+	unitFileMode = 0o600
 	// logFileMode is the mode for the touched launchd log file.
 	logFileMode               = 0o644
 	launchdUnloadPollLimit    = 50
