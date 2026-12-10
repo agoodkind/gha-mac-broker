@@ -1,4 +1,7 @@
-# golangci-lint: generated_at=2026-11-10T10:02:15Z
+# golangci-lint: generated_at=2026-12-10T04:57:52Z
+cmd/gha-mac-broker/hoststats.go:57:3: main.configReloadWatcherOptions is missing fields interval, stat, load, log (exhaustruct_v5)	# golangci-lint:first_added=2026-12-10T04:57:52Z last_seen=2026-12-10T04:57:52Z
+internal/updateopts/options.go:29:9: selfupdate.Options is missing field RequiredAssets (exhaustruct_v5)	# golangci-lint:first_added=2026-12-10T04:57:52Z last_seen=2026-12-10T04:57:52Z
+internal/updateopts/options.go:30:11: selfupdate.Config is missing fields Interval, SignerWorkflowURI, APIBaseURL, APIBaseURLEnv, AuthToken, ValidateEnv, MaxDownloadBytes, MaxBinaryBytes, CurrentDirty (exhaustruct_v5)	# golangci-lint:first_added=2026-12-10T04:57:52Z last_seen=2026-12-10T04:57:52Z
 cmd/gha-mac-broker/deploy.go:24:1: godoc line is too long (80 > 77) (godoclint)	# golangci-lint:first_added=2026-11-08T23:08:51Z last_seen=2026-11-10T10:02:15Z
 cmd/gha-mac-broker/deploy.go:26:1: godoc line is too long (81 > 77) (godoclint)	# golangci-lint:first_added=2026-11-08T23:08:51Z last_seen=2026-11-10T10:02:15Z
 cmd/gha-mac-broker/deploy.go:93:3: return with no blank line before (nlreturn)	# golangci-lint:first_added=2026-11-08T23:08:32Z last_seen=2026-11-10T10:02:15Z
