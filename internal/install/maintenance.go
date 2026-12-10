@@ -24,7 +24,7 @@ var maintenancePlistTemplate string
 
 const (
 	maintenanceLaunchdLabel = "io.goodkind.gha-mac-broker-maintenance"
-	maintenanceScriptMode   = 0o755
+	maintenanceScriptMode   = 0o600
 )
 
 type maintenanceTemplateData struct {
