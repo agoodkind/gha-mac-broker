@@ -32,6 +32,9 @@ func (err *httpPanicError) Error() string { return err.message }
 //		readTimeout,
 //		shutdownTimeout,
 //	)
+//	if err != nil {
+//		return err
+//	}
 func Serve(
 	ctx context.Context,
 	listener net.Listener,
@@ -40,6 +43,10 @@ func Serve(
 	readTimeout time.Duration,
 	shutdownTimeout time.Duration,
 ) error {
+	if srv, ok := handler.(*Server); ok && srv.runs != nil {
+		srv.startWebhookCIDRsRefresh(ctx)
+	}
+
 	httpSrv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: readTimeout,

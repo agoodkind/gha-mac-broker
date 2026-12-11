@@ -22,6 +22,7 @@ import (
 	"goodkind.io/gha-mac-broker/internal/hostedload"
 	"goodkind.io/gha-mac-broker/internal/hoststats"
 	"goodkind.io/gha-mac-broker/internal/runnerpool"
+	"goodkind.io/gha-mac-broker/internal/webhookcidrs"
 )
 
 const maxBodyBytes = 1 << 20
@@ -196,11 +197,44 @@ func (s *Server) Reconfigure(
 	defer s.mu.Unlock()
 	s.webhookKey = append([]byte(nil), webhookKey...)
 	s.capacityToken = append([]byte(nil), capacityToken...)
-	s.webhookCIDRs = append([]*net.IPNet(nil), webhookCIDRs...)
+	if len(webhookCIDRs) > 0 {
+		s.webhookCIDRs = append([]*net.IPNet(nil), webhookCIDRs...)
+	}
+
 	s.cfg = cfg
+	if len(s.webhookCIDRs) == 0 {
+		slog.Warn("webhook IP guard disabled: no CIDRs configured")
+	}
+}
+
+// SetWebhookCIDRs atomically replaces the live /webhook IP allowlist without
+// touching any other config fields.
+func (s *Server) SetWebhookCIDRs(webhookCIDRs []*net.IPNet) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.webhookCIDRs = append([]*net.IPNet(nil), webhookCIDRs...)
 	if len(webhookCIDRs) == 0 {
 		slog.Warn("webhook IP guard disabled: no CIDRs configured")
 	}
+}
+
+// WebhookCIDRs returns a copy of the currently active /webhook IP allowlist.
+func (s *Server) WebhookCIDRs() []*net.IPNet {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return append([]*net.IPNet(nil), s.webhookCIDRs...)
+}
+
+// WebhookCIDRsPath returns the configured cache path from the active config.
+func (s *Server) WebhookCIDRsPath() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cfg == nil {
+		return ""
+	}
+
+	return s.cfg.App.WebhookCIDRsPath
 }
 
 func (s *Server) configSnapshot() serverConfig {
@@ -221,6 +255,34 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+func (s *Server) startWebhookCIDRsRefresh(ctx context.Context) {
+	if err := webhookcidrs.RefreshOnce(
+		ctx,
+		s,
+		s.WebhookCIDRsPath(),
+		nil,
+		webhookcidrs.DefaultMetaURL,
+	); err != nil {
+		slog.WarnContext(
+			ctx,
+			"initial github webhook CIDRs refresh failed; keeping startup list",
+			"err",
+			err,
+			"count",
+			len(s.WebhookCIDRs()),
+		)
+	}
+
+	_ = webhookcidrs.StartRefresh(
+		ctx,
+		s,
+		s.WebhookCIDRsPath,
+		nil,
+		webhookcidrs.DefaultMetaURL,
+		webhookcidrs.DefaultRefreshInterval,
+	)
+}
+
 // handleWebhook processes GitHub workflow_job and pull_request webhook
 // deliveries.
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
@@ -234,7 +296,6 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.InfoContext(r.Context(), "webhook received")
 	body, ok := s.readVerifiedBody(w, r, liveConfig)
 	if !ok {
 		return
@@ -247,6 +308,21 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
+
+	slog.InfoContext(
+		r.Context(),
+		"webhook received",
+		"event",
+		r.Header.Get(githubEventHeader),
+		"action",
+		string(payload.Action),
+		"repo",
+		payload.Repository.FullName,
+		"job_id",
+		payload.WorkflowJob.ID,
+		"labels",
+		payload.WorkflowJob.Labels,
+	)
 
 	if r.Header.Get(githubEventHeader) == eventPullRequest {
 		s.handlePullRequestClose(w, r, payload)
