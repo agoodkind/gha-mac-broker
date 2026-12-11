@@ -8,6 +8,14 @@ lint:
     - ENUM_VALUE_PREFIX
     - PACKAGE_DIRECTORY_MATCH
     - RPC_RESPONSE_STANDARD_NAME
+  ignore_only:
+    ENUM_ZERO_VALUE_SUFFIX:
+      - api/cas/v1
+      - api/keyvalue/v1
+    RPC_REQUEST_STANDARD_NAME:
+      - api/cas/v1
+    SERVICE_SUFFIX:
+      - api/keyvalue/v1
 breaking:
   use:
     - FILE
