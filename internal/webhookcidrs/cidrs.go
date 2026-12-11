@@ -53,11 +53,13 @@ type metaResponse struct {
 //
 // Example:
 //
+//	// GitHub /meta returns {"hooks": ["9.234.106.48/28", "140.82.112.0/20"]}.
 //	raw, nets, err := webhookcidrs.Fetch(ctx, nil, webhookcidrs.DefaultMetaURL)
 //	if err != nil {
 //		return err
 //	}
-//	fmt.Println(len(raw), len(nets))
+//	// raw[0] == "9.234.106.48/28"
+//	// nets[0].Contains(net.ParseIP("9.234.106.50")) == true
 func Fetch(
 	ctx context.Context,
 	client *http.Client,
@@ -127,11 +129,16 @@ func Fetch(
 //
 // Example:
 //
-//	raw, nets, err := webhookcidrs.Parse([]string{"140.82.112.0/20"})
+//	raw, nets, err := webhookcidrs.Parse([]string{
+//		"# GitHub hook ranges",
+//		"",
+//		" 140.82.112.0/20 ",
+//	})
 //	if err != nil {
 //		return err
 //	}
-//	fmt.Println(len(raw), len(nets))
+//	// raw == []string{"140.82.112.0/20"}
+//	// nets[0].Contains(net.ParseIP("140.82.115.10")) == true
 func Parse(entries []string) ([]string, []*net.IPNet, error) {
 	raw := make([]string, 0, len(entries))
 	nets := make([]*net.IPNet, 0, len(entries))
@@ -169,9 +176,16 @@ func Parse(entries []string) ([]string, []*net.IPNet, error) {
 //
 // Example:
 //
-//	if err := webhookcidrs.WriteCache("/path/to/cidrs.txt", raw); err != nil {
+//	err := webhookcidrs.WriteCache("/var/lib/broker/cidrs.txt", []string{
+//		"9.234.106.48/28",
+//		"140.82.112.0/20",
+//	})
+//	if err != nil {
 //		return err
 //	}
+//	// /var/lib/broker/cidrs.txt (mode 0600) now contains:
+//	// 9.234.106.48/28
+//	// 140.82.112.0/20
 func WriteCache(path string, raw []string) error {
 	if path == "" {
 		return nil
