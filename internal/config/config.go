@@ -19,7 +19,7 @@ import (
 // DefaultBaseImage is the Cirrus base the golden is built from when config does
 // not override it. It is the Xcode-bearing image (pinned) so the golden can
 // build Swift; the CLI flag and config.toml both default to this.
-const DefaultBaseImage = "ghcr.io/cirruslabs/macos-tahoe-xcode:26.5"
+const DefaultBaseImage = "ghcr.io/cirruslabs/macos-tahoe-xcode:27.2"
 
 const (
 	defaultWarmBudget                 = 2
