@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"goodkind.io/gha-mac-broker/internal/cas"
 	"goodkind.io/gha-mac-broker/internal/clock"
 	"goodkind.io/gha-mac-broker/internal/config"
 	"goodkind.io/gha-mac-broker/internal/hostedload"
@@ -118,6 +119,8 @@ type statusResponse struct {
 	HostStats hoststats.Sample        `json:"host_stats"`
 }
 
+const casHTTPTimeout = 60 * time.Second
+
 // recentRoutedRepoTTL bounds how long a repository that probed /capacity stays
 // on the fast 15-second sweep list.
 const recentRoutedRepoTTL = 10 * time.Minute
@@ -134,6 +137,9 @@ type Server struct {
 	hostedTracker *hostedload.Tracker
 	stats         statsProvider
 	runs          runCanceller
+	casStore      *cas.Store
+	casHandler    http.Handler
+	casInitErr    error
 	recentRepos   map[string]time.Time
 	now           clock.Clock
 }
@@ -146,6 +152,22 @@ type Option func(*Server)
 // acknowledged and no run is cancelled.
 func WithRunCanceller(rc runCanceller) Option {
 	return func(s *Server) { s.runs = rc }
+}
+
+// WithCAS mounts a custom compilation cache HTTP handler on the broker mux.
+//
+// The handler serves every prefix returned by cas.ServicePrefixes behind
+// Bearer authentication and overrides automatic cas.Store creation from cfg.
+//
+// Example:
+//
+//	srv := server.New(
+//		secret, cfg, token, cidrs, pool, tracker, stats,
+//		server.WithCAS(casHandler),
+//	)
+//	srv.ServeHTTP(recorder, req)
+func WithCAS(handler http.Handler) Option {
+	return func(s *Server) { s.casHandler = handler }
 }
 
 type serverConfig struct {
@@ -177,6 +199,9 @@ func New(
 		hostedTracker: hostedTracker,
 		stats:         stats,
 		runs:          nil,
+		casStore:      nil,
+		casHandler:    nil,
+		casInitErr:    nil,
 		recentRepos:   make(map[string]time.Time),
 		now:           clock.System(),
 	}
@@ -185,10 +210,20 @@ func New(
 		opt(s)
 	}
 
+	s.initCASFromConfig()
+
 	s.mux.HandleFunc("/webhook", s.handleWebhook)
 	s.mux.HandleFunc("/capacity", s.handleCapacity)
 	s.mux.HandleFunc("/status", s.handleStatus)
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
+	if s.casHandler != nil {
+		authenticatedCAS := s.RequireBearer(s.casHandler)
+
+		for _, prefix := range cas.ServicePrefixes() {
+			s.mux.Handle(prefix, authenticatedCAS)
+		}
+	}
+
 	if len(webhookCIDRs) == 0 {
 		slog.Warn("webhook IP guard disabled: no CIDRs configured")
 	}
@@ -247,6 +282,32 @@ func (s *Server) WebhookCIDRsPath() string {
 	return s.cfg.App.WebhookCIDRsPath
 }
 
+// RequireBearer wraps next with the broker's constant-time Bearer token check.
+//
+// Requests missing a matching Authorization Bearer token receive HTTP 401 and
+// do not invoke next. Token updates applied via Reconfigure take effect
+// immediately.
+//
+// Example:
+//
+//	protected := srv.RequireBearer(casHandler)
+//	protected.ServeHTTP(recorder, req)
+func (s *Server) RequireBearer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkBearerToken(w, r) {
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ServeHTTP implements [http.Handler] by delegating to the internal mux.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	slog.DebugContext(r.Context(), "http request", "method", r.Method, "path", r.URL.Path)
+	s.mux.ServeHTTP(w, r)
+}
+
 func (s *Server) configSnapshot() serverConfig {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -257,12 +318,6 @@ func (s *Server) configSnapshot() serverConfig {
 		webhookCIDRs:  s.webhookCIDRs,
 		cfg:           s.cfg,
 	}
-}
-
-// ServeHTTP implements [http.Handler] by delegating to the internal mux.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	slog.DebugContext(r.Context(), "http request", "method", r.Method, "path", r.URL.Path)
-	s.mux.ServeHTTP(w, r)
 }
 
 func (s *Server) startWebhookCIDRsRefresh(ctx context.Context) {
@@ -748,6 +803,81 @@ func hasLabel(cfg *config.Config, jobLabels []string) bool {
 	}
 
 	return false
+}
+
+func (s *Server) initCASFromConfig() {
+	if s.casHandler != nil || s.cfg == nil {
+		return
+	}
+
+	if s.cfg.CAS.Enabled != nil && !*s.cfg.CAS.Enabled {
+		return
+	}
+
+	if s.cfg.CAS.Dir == "" {
+		return
+	}
+
+	store, err := cas.NewStore(s.cfg.CAS.Dir)
+	if err != nil {
+		slog.Error("init cas store failed", "err", err, "dir", s.cfg.CAS.Dir)
+		s.casInitErr = fmt.Errorf("init cas store: %w", err)
+
+		return
+	}
+
+	s.casStore = store
+	WithCAS(cas.NewHTTPHandler(store))(s)
+}
+
+func (s *Server) startCAS(
+	ctx context.Context,
+	shutdownTimeout time.Duration,
+) (<-chan error, error) {
+	if s.casInitErr != nil {
+		return nil, s.casInitErr
+	}
+
+	if s.casStore != nil && s.cfg != nil {
+		_ = s.casStore.StartEvictionLoop(
+			ctx,
+			s.cfg.CAS.MaxBytes,
+			time.Duration(s.cfg.CAS.EvictionInterval),
+		)
+	}
+
+	if s.cfg == nil || s.cfg.CAS.ListenAddr == "" || s.casHandler == nil {
+		return nil, nil
+	}
+
+	var listenConfig net.ListenConfig
+	listener, err := listenConfig.Listen(ctx, "tcp", s.cfg.CAS.ListenAddr)
+	if err != nil {
+		slog.ErrorContext(ctx, "cas lan listen failed", "err", err, "addr", s.cfg.CAS.ListenAddr)
+		return nil, fmt.Errorf("listen cas %q: %w", s.cfg.CAS.ListenAddr, err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				panicErr := &httpPanicError{message: fmt.Sprintf("panic: %v", rec)}
+				slog.ErrorContext(ctx, "cas lan server panic recovered", "err", panicErr)
+				errCh <- panicErr
+			}
+		}()
+		slog.InfoContext(ctx, "cas lan server listening", "addr", listener.Addr().String())
+		errCh <- Serve(
+			ctx,
+			listener,
+			s.RequireBearer(s.casHandler),
+			nil,
+			casHTTPTimeout,
+			shutdownTimeout,
+		)
+	}()
+
+	return errCh, nil
 }
 
 func (s *Server) checkBearerToken(w http.ResponseWriter, r *http.Request) bool {

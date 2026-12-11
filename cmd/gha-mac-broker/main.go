@@ -40,6 +40,8 @@ import (
 	"time"
 
 	"goodkind.io/gha-mac-broker/internal/broker"
+	"goodkind.io/gha-mac-broker/internal/cas"
+	"goodkind.io/gha-mac-broker/internal/cli"
 	"goodkind.io/gha-mac-broker/internal/config"
 	"goodkind.io/gha-mac-broker/internal/fastpull"
 	"goodkind.io/gha-mac-broker/internal/ghapp"
@@ -51,7 +53,6 @@ import (
 	"goodkind.io/gha-mac-broker/internal/skopeo"
 	"goodkind.io/gha-mac-broker/internal/tart"
 	"goodkind.io/gha-mac-broker/internal/updateopts"
-	"goodkind.io/gha-mac-broker/internal/version"
 	"goodkind.io/go-makefile/selfupdate"
 )
 
@@ -104,55 +105,24 @@ var (
 
 func main() {
 	setupLogging()
-	ctx := context.Background()
-	slog.LogAttrs(ctx, slog.LevelInfo, "gha-mac-broker invocation", version.Attrs()...)
-
-	if len(os.Args) < 2 {
-		usage()
-		os.Exit(2)
-	}
-
-	args := os.Args[2:]
-
-	var err error
-	switch commandName(os.Args[1]) {
-	case commandVersion:
-		fmt.Printf("gha-mac-broker %s (%s)\n", version.Version, version.Commit)
-	case commandJITConfig:
-		err = runJITConfig(ctx, args)
-	case commandBind:
-		err = runBind(ctx, args)
-	case commandServe:
-		err = runServe(ctx, args)
-	case commandStatus:
-		err = runStatus(ctx, args)
-	case commandBuildGolden:
-		err = runBuildGolden(ctx, args)
-	case commandInstall:
-		err = runInstall(ctx, args)
-	case commandUninstall:
-		err = runUninstall(ctx, args)
-	case commandUpdate:
-		err = runUpdate(ctx, args)
-	case commandDeploy:
-		err = runDeploy(ctx, args)
-	case commandGuestAgent:
-		err = runGuestAgent(ctx, args)
-	case commandGoldenProv:
-		err = runGoldenProvision(ctx, args)
-	case commandGuestDial:
-		err = runGuestDial(ctx, args)
-	case commandGuestWriteSlt:
-		err = runGuestWriteSlots(ctx, args)
-	default:
-		usage()
-		os.Exit(2)
-	}
-
-	if err != nil {
-		slog.ErrorContext(ctx, "command failed", "err", err)
-		os.Exit(1)
-	}
+	slog.Debug("gha-mac-broker main")
+	router := cli.NewRouter(usage, os.Stdout)
+	cli.RegisterVersion(router, commandVersion)
+	cli.Register(router, commandJITConfig, runJITConfig)
+	cli.Register(router, commandBind, runBind)
+	cli.Register(router, commandServe, runServe)
+	cli.Register(router, commandStatus, runStatus)
+	cli.Register(router, commandBuildGolden, runBuildGolden)
+	cli.Register(router, commandInstall, runInstall)
+	cli.Register(router, commandUninstall, runUninstall)
+	cli.Register(router, commandUpdate, runUpdate)
+	cli.Register(router, commandDeploy, runDeploy)
+	cli.Register(router, commandGuestAgent, runGuestAgent)
+	cli.Register(router, commandGoldenProv, runGoldenProvision)
+	cli.Register(router, commandGuestDial, runGuestDial)
+	cli.Register(router, commandGuestWriteSlt, runGuestWriteSlots)
+	cli.Register(router, cas.CommandProxy, cas.RunProxyCLI)
+	os.Exit(router.Run(os.Args))
 }
 
 func usage() {

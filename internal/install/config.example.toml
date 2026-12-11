@@ -66,3 +66,14 @@ interval_seconds = 3600
 enabled = true
 interval = "60s"
 disk_path = "/"
+
+[cas]
+# Concurrency-safe LLVM/Xcode compilation cache (CASDBService + KeyValueDB).
+# Mounted on listen_addr behind Bearer auth (Cloudflare Tunnel for GitHub-hosted
+# runners) and optionally on a dedicated LAN listener for Tart pool VMs.
+enabled = true
+listen_addr = ":8081"
+# Must stay outside tart.cache_dir so VMs cannot write to it over virtiofs.
+dir = "/Users/you/Library/Caches/gha-mac-broker/cas"
+max_bytes = 53687091200
+eviction_interval = "10m"
