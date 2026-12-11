@@ -18,9 +18,11 @@ import (
 	"sync"
 	"time"
 
+	"goodkind.io/gha-mac-broker/internal/clock"
 	"goodkind.io/gha-mac-broker/internal/config"
 	"goodkind.io/gha-mac-broker/internal/hostedload"
 	"goodkind.io/gha-mac-broker/internal/hoststats"
+	"goodkind.io/gha-mac-broker/internal/queuesweep"
 	"goodkind.io/gha-mac-broker/internal/runnerpool"
 	"goodkind.io/gha-mac-broker/internal/webhookcidrs"
 )
@@ -116,6 +118,10 @@ type statusResponse struct {
 	HostStats hoststats.Sample        `json:"host_stats"`
 }
 
+// recentRoutedRepoTTL bounds how long a repository that probed /capacity stays
+// on the fast 15-second sweep list.
+const recentRoutedRepoTTL = 10 * time.Minute
+
 // Server handles the /webhook, /capacity, /status, and /healthz endpoints.
 type Server struct {
 	mux           *http.ServeMux
@@ -128,6 +134,8 @@ type Server struct {
 	hostedTracker *hostedload.Tracker
 	stats         statsProvider
 	runs          runCanceller
+	recentRepos   map[string]time.Time
+	now           clock.Clock
 }
 
 // Option configures a Server built by New.
@@ -169,6 +177,8 @@ func New(
 		hostedTracker: hostedTracker,
 		stats:         stats,
 		runs:          nil,
+		recentRepos:   make(map[string]time.Time),
+		now:           clock.System(),
 	}
 
 	for _, opt := range opts {
@@ -281,6 +291,75 @@ func (s *Server) startWebhookCIDRsRefresh(ctx context.Context) {
 		webhookcidrs.DefaultMetaURL,
 		webhookcidrs.DefaultRefreshInterval,
 	)
+}
+
+func (s *Server) startQueueSweep(ctx context.Context) {
+	ghClient, hasGitHub := s.runs.(queuesweep.GitHubClient)
+	sweepPool, hasPool := s.pool.(queuesweep.Pool)
+	if !hasGitHub || !hasPool {
+		return
+	}
+
+	_ = queuesweep.Start(
+		ctx,
+		ghClient,
+		sweepPool,
+		s.queueSweepConfig,
+		queuesweep.Options{
+			Interval:          queuesweep.DefaultInterval,
+			FullSweepInterval: queuesweep.DefaultFullSweepInterval,
+			ClaimGrace:        queuesweep.DefaultClaimGrace,
+			StrandedTimeout:   queuesweep.DefaultStrandedTimeout,
+			Now:               s.currentTime,
+		},
+	)
+}
+
+func (s *Server) queueSweepConfig() queuesweep.ConfigSnapshot {
+	now := s.currentTime()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg == nil {
+		return queuesweep.ConfigSnapshot{Repos: nil, Labels: nil}
+	}
+
+	repos := make([]string, 0, len(s.recentRepos))
+	for repo, expiresAt := range s.recentRepos {
+		if now.After(expiresAt) {
+			delete(s.recentRepos, repo)
+
+			continue
+		}
+
+		repos = append(repos, repo)
+	}
+
+	return queuesweep.ConfigSnapshot{
+		Repos:  repos,
+		Labels: append([]string(nil), s.cfg.Labels...),
+	}
+}
+
+func (s *Server) recordRoutedRepo(repo string) {
+	if repo == "" || !strings.Contains(repo, "/") {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recentRepos == nil {
+		s.recentRepos = make(map[string]time.Time)
+	}
+
+	s.recentRepos[repo] = s.currentTime().Add(recentRoutedRepoTTL)
+}
+
+func (s *Server) currentTime() time.Time {
+	if s.now == nil {
+		return clock.System().Now()
+	}
+
+	return s.now.Now()
 }
 
 // handleWebhook processes GitHub workflow_job and pull_request webhook
@@ -567,12 +646,19 @@ func (s *Server) dispatchJob(
 		JobID: payload.WorkflowJob.ID,
 		RunID: payload.WorkflowJob.RunID,
 	}
-	if err := s.pool.Enqueue(ctx, job); err != nil {
+	var enqueueErr error
+	if dedupePool, ok := s.pool.(queuesweep.Pool); ok {
+		_, enqueueErr = dedupePool.EnqueueIfAbsent(ctx, job)
+	} else {
+		enqueueErr = s.pool.Enqueue(ctx, job)
+	}
+
+	if enqueueErr != nil {
 		slog.WarnContext(
 			ctx,
 			"runner pool enqueue failed",
 			"err",
-			err,
+			enqueueErr,
 			"repo",
 			repo,
 			"run_id",
@@ -619,7 +705,12 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, capacityResponse{Available: s.pool.Ready(), HostedFree: hostedFree})
+	available := s.pool.Ready()
+	if available {
+		s.recordRoutedRepo(repo)
+	}
+
+	writeJSON(w, capacityResponse{Available: available, HostedFree: hostedFree})
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {

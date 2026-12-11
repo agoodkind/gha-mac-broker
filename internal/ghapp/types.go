@@ -1,5 +1,7 @@
 package ghapp
 
+import "time"
+
 // jitConfigRequest is the body of generate-jitconfig.
 type jitConfigRequest struct {
 	Name          string   `json:"name"`
@@ -59,6 +61,28 @@ type runJobsResponse struct {
 		Status string   `json:"status"`
 		Labels []string `json:"labels"`
 	} `json:"jobs"`
+}
+
+// queuedRunJobsResponse is the subset of the run jobs response read by
+// ListQueuedPoolJobs, including job creation timestamps for age checks.
+type queuedRunJobsResponse struct {
+	TotalCount int `json:"total_count"`
+	Jobs       []struct {
+		ID        int64     `json:"id"`
+		Status    string    `json:"status"`
+		Labels    []string  `json:"labels"`
+		CreatedAt time.Time `json:"created_at"`
+	} `json:"jobs"`
+}
+
+// QueuedPoolJob represents one GitHub Actions workflow job waiting on a pool
+// runner label.
+type QueuedPoolJob struct {
+	Repo      string
+	RunID     int64
+	JobID     int64
+	Labels    []string
+	CreatedAt time.Time
 }
 
 // JITConfig stores the configuration for one generated runner.

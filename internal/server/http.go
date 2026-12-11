@@ -45,6 +45,7 @@ func Serve(
 ) error {
 	if srv, ok := handler.(*Server); ok && srv.runs != nil {
 		srv.startWebhookCIDRsRefresh(ctx)
+		srv.startQueueSweep(ctx)
 	}
 
 	httpSrv := &http.Server{

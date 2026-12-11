@@ -34,8 +34,10 @@ func (e *panicError) Error() string { return e.message }
 //
 // Example:
 //
-//	if err := webhookcidrs.RefreshOnce(ctx, srv, cachePath, nil, ""); err != nil {
-//		slog.Warn("refresh failed", "err", err)
+//	// On HTTP 200, srv's allowlist updates immediately and cidrs.txt is replaced atomically.
+//	// On HTTP 503, srv keeps its previous allowlist and RefreshOnce returns ErrMetaStatus.
+//	if err := webhookcidrs.RefreshOnce(ctx, srv, "/etc/broker/cidrs.txt", nil, ""); err != nil {
+//		slog.Warn("keeping existing allowlist after refresh failure", "err", err)
 //	}
 func RefreshOnce(
 	ctx context.Context,
@@ -85,6 +87,8 @@ func RefreshOnce(
 //
 // Example:
 //
+//	// Every 6 hours, live /meta ranges replace srv's allowlist and update cidrs.txt.
+//	// Canceling ctx stops the ticker and closes done after any in-flight refresh finishes.
 //	ctx, cancel := context.WithCancel(context.Background())
 //	done := webhookcidrs.StartRefresh(
 //		ctx,
@@ -92,7 +96,7 @@ func RefreshOnce(
 //		srv.WebhookCIDRsPath,
 //		nil,
 //		webhookcidrs.DefaultMetaURL,
-//		webhookcidrs.DefaultRefreshInterval,
+//		6*time.Hour,
 //	)
 //	cancel()
 //	<-done
