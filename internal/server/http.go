@@ -43,9 +43,23 @@ func Serve(
 	readTimeout time.Duration,
 	shutdownTimeout time.Duration,
 ) error {
-	if srv, ok := handler.(*Server); ok && srv.runs != nil {
-		srv.startWebhookCIDRsRefresh(ctx)
-		srv.startQueueSweep(ctx)
+	casCtx, cancelCAS := context.WithCancel(ctx)
+	defer cancelCAS()
+
+	var casLANErrCh <-chan error
+	if srv, ok := handler.(*Server); ok {
+		var casErr error
+		casLANErrCh, casErr = srv.startCAS(casCtx, shutdownTimeout)
+		if casErr != nil {
+			slog.ErrorContext(ctx, "start cas failed", "err", casErr)
+
+			return fmt.Errorf("start cas: %w", casErr)
+		}
+
+		if srv.runs != nil {
+			srv.startWebhookCIDRsRefresh(ctx)
+			srv.startQueueSweep(ctx)
+		}
 	}
 
 	httpSrv := &http.Server{
@@ -53,6 +67,9 @@ func Serve(
 		ReadHeaderTimeout: readTimeout,
 		ReadTimeout:       readTimeout,
 	}
+	httpSrv.Protocols = new(http.Protocols)
+	httpSrv.Protocols.SetHTTP1(true)
+	httpSrv.Protocols.SetUnencryptedHTTP2(true)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -78,18 +95,29 @@ func Serve(
 		onReady()
 	}
 
+	var serveErr error
 	select {
 	case <-ctx.Done():
 		slog.InfoContext(ctx, "shutting down", "reason", ctx.Err())
 	case err := <-errCh:
-		return err
+		serveErr = err
 	}
 
-	shutCtx, shutCancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
-	defer shutCancel()
-	if err := httpSrv.Shutdown(shutCtx); err != nil {
-		slog.WarnContext(shutCtx, "http shutdown error", "err", err)
+	cancelCAS()
+
+	if serveErr == nil {
+		shutCtx, shutCancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+		defer shutCancel()
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			slog.WarnContext(shutCtx, "http shutdown error", "err", err)
+		}
 	}
 
-	return nil
+	if casLANErrCh != nil {
+		if casErr := <-casLANErrCh; casErr != nil && serveErr == nil {
+			serveErr = casErr
+		}
+	}
+
+	return serveErr
 }

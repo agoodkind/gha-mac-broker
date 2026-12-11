@@ -525,3 +525,170 @@ interval = "-1m"
 		t.Errorf("error = %q, want metrics.interval validation", err.Error())
 	}
 }
+
+func TestLoadCASDefaults(t *testing.T) {
+	path := writeConfig(
+		t,
+		`
+[app]
+app_id = "12345"
+private_key_path = "/tmp/key.pem"
+
+[tart]
+`,
+	)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if cfg.CAS.Enabled == nil {
+		t.Fatal("default cas enabled should be set")
+	}
+
+	if !*cfg.CAS.Enabled {
+		t.Error("default cas enabled should be true")
+	}
+
+	if cfg.CAS.ListenAddr != "" {
+		t.Errorf("default cas listen_addr = %q, want empty", cfg.CAS.ListenAddr)
+	}
+
+	wantCASDir := filepath.Join(os.TempDir(), "gha-mac-broker-cas")
+	if home, err := os.UserHomeDir(); err == nil {
+		wantCASDir = filepath.Join(home, "Library", "Caches", "gha-mac-broker", "cas")
+	}
+
+	if cfg.CAS.Dir != wantCASDir {
+		t.Errorf("default cas dir = %q, want %q", cfg.CAS.Dir, wantCASDir)
+	}
+
+	if cfg.CAS.MaxBytes != defaultCASMaxBytes {
+		t.Errorf("default cas max_bytes = %d, want %d", cfg.CAS.MaxBytes, defaultCASMaxBytes)
+	}
+
+	if time.Duration(cfg.CAS.EvictionInterval) != defaultCASEvictionInterval {
+		t.Errorf(
+			"default cas eviction_interval = %s, want %s",
+			time.Duration(cfg.CAS.EvictionInterval),
+			defaultCASEvictionInterval,
+		)
+	}
+}
+
+func TestLoadCASConfig(t *testing.T) {
+	path := writeConfig(
+		t,
+		`
+[app]
+app_id = "12345"
+private_key_path = "/tmp/key.pem"
+
+[tart]
+cache_dir = "/tmp/pool-cache"
+
+[cas]
+enabled = false
+listen_addr = ":8081"
+dir = "/tmp/custom-cas"
+max_bytes = -1
+eviction_interval = "5m"
+`,
+	)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if cfg.CAS.Enabled == nil {
+		t.Fatal("cas enabled should be set")
+	}
+
+	if *cfg.CAS.Enabled {
+		t.Error("cas enabled should be false")
+	}
+
+	if cfg.CAS.ListenAddr != ":8081" {
+		t.Errorf("cas listen_addr = %q, want :8081", cfg.CAS.ListenAddr)
+	}
+
+	if cfg.CAS.Dir != "/tmp/custom-cas" {
+		t.Errorf("cas dir = %q, want /tmp/custom-cas", cfg.CAS.Dir)
+	}
+
+	if cfg.CAS.MaxBytes != -1 {
+		t.Errorf("cas max_bytes = %d, want -1", cfg.CAS.MaxBytes)
+	}
+
+	if time.Duration(cfg.CAS.EvictionInterval) != 5*time.Minute {
+		t.Errorf("cas eviction_interval = %s, want 5m0s", time.Duration(cfg.CAS.EvictionInterval))
+	}
+}
+
+func TestLoadRejectsNegativeCASEvictionInterval(t *testing.T) {
+	path := writeConfig(
+		t,
+		`
+[app]
+app_id = "12345"
+private_key_path = "/tmp/key.pem"
+
+[cas]
+eviction_interval = "-1m"
+
+[tart]
+`,
+	)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error for negative cas eviction_interval")
+	}
+
+	if !strings.Contains(err.Error(), "cas.eviction_interval must not be negative") {
+		t.Errorf("error = %q, want cas.eviction_interval validation", err.Error())
+	}
+}
+
+func TestLoadRejectsCASDirInsideCacheDir(t *testing.T) {
+	testCases := []struct {
+		name   string
+		casDir string
+	}{
+		{name: "nested subdir", casDir: "/tmp/pool-cache/cas"},
+		{name: "identical dir", casDir: "/tmp/pool-cache"},
+		{name: "dot-laden nested path", casDir: "/tmp/pool-cache/sub/../cas"},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(
+			testCase.name,
+			func(t *testing.T) {
+				path := writeConfig(
+					t,
+					`
+[app]
+app_id = "12345"
+private_key_path = "/tmp/key.pem"
+
+[tart]
+cache_dir = "/tmp/pool-cache"
+
+[cas]
+dir = "`+testCase.casDir+`"
+`,
+				)
+				_, err := Load(path)
+				if err == nil {
+					t.Fatalf("expected error for cas.dir %q inside tart.cache_dir", testCase.casDir)
+				}
+
+				if !strings.Contains(err.Error(), "cas.dir") ||
+					!strings.Contains(err.Error(), "must not be inside") {
+					t.Errorf("error = %q, want cas.dir containment validation", err.Error())
+				}
+			},
+		)
+	}
+}

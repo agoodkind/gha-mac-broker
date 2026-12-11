@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"goodkind.io/gha-mac-broker/internal/cas"
 	"goodkind.io/gha-mac-broker/internal/config"
 	"goodkind.io/gha-mac-broker/internal/hostedload"
 	"goodkind.io/gha-mac-broker/internal/hoststats"
@@ -1169,5 +1170,167 @@ func TestWorkflowJobWebhookIgnoresPullRequestPath(t *testing.T) {
 
 	if got := len(rc.Calls()); got != 0 {
 		t.Fatalf("cancel calls = %d, want 0 for a workflow_job delivery", got)
+	}
+}
+
+func TestWithCASMountsServicePrefixesBehindBearerAuth(t *testing.T) {
+	var calledPaths []string
+	stubCAS := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calledPaths = append(calledPaths, r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	srv := New(
+		testSecret,
+		newTestConfig(),
+		testCapacityToken,
+		nil,
+		&testPool{},
+		hostedload.NewTracker(),
+		nil,
+		WithCAS(stubCAS),
+	)
+
+	for _, prefix := range cas.ServicePrefixes() {
+		target := prefix + "ProbeMethod"
+
+		unauthReq := httptest.NewRequest(http.MethodPost, target, nil)
+		unauthRec := httptest.NewRecorder()
+		srv.ServeHTTP(unauthRec, unauthReq)
+		if unauthRec.Code != http.StatusUnauthorized {
+			t.Fatalf("POST %s without token = %d, want 401", target, unauthRec.Code)
+		}
+
+		wrongReq := httptest.NewRequest(http.MethodPost, target, nil)
+		wrongReq.Header.Set("Authorization", "Bearer wrong-token")
+		wrongRec := httptest.NewRecorder()
+		srv.ServeHTTP(wrongRec, wrongReq)
+		if wrongRec.Code != http.StatusUnauthorized {
+			t.Fatalf("POST %s with wrong token = %d, want 401", target, wrongRec.Code)
+		}
+
+		authReq := httptest.NewRequest(http.MethodPost, target, nil)
+		authReq.Header.Set("Authorization", "Bearer "+string(testCapacityToken))
+		authRec := httptest.NewRecorder()
+		srv.ServeHTTP(authRec, authReq)
+		if authRec.Code != http.StatusOK {
+			t.Fatalf("POST %s with valid token = %d, want 200", target, authRec.Code)
+		}
+	}
+
+	if len(calledPaths) != len(cas.ServicePrefixes()) {
+		t.Fatalf("called paths = %v, want %d calls", calledPaths, len(cas.ServicePrefixes()))
+	}
+}
+
+func TestRequireBearer(t *testing.T) {
+	srv := New(
+		testSecret,
+		newTestConfig(),
+		testCapacityToken,
+		nil,
+		&testPool{},
+		hostedload.NewTracker(),
+		nil,
+	)
+
+	calls := 0
+	protected := srv.RequireBearer(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	)
+
+	testCases := []struct {
+		name       string
+		authHeader string
+		wantStatus int
+		wantCall   bool
+	}{
+		{
+			name:       "missing header",
+			authHeader: "",
+			wantStatus: http.StatusUnauthorized,
+			wantCall:   false,
+		},
+		{
+			name:       "non-bearer scheme",
+			authHeader: "Basic dXNlcjpwYXNz",
+			wantStatus: http.StatusUnauthorized,
+			wantCall:   false,
+		},
+		{
+			name:       "wrong token",
+			authHeader: "Bearer wrong-token",
+			wantStatus: http.StatusUnauthorized,
+			wantCall:   false,
+		},
+		{
+			name:       "valid token",
+			authHeader: "Bearer " + string(testCapacityToken),
+			wantStatus: http.StatusNoContent,
+			wantCall:   true,
+		},
+		{
+			name:       "case-insensitive bearer prefix",
+			authHeader: "bearer " + string(testCapacityToken),
+			wantStatus: http.StatusNoContent,
+			wantCall:   true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(
+			testCase.name,
+			func(t *testing.T) {
+				before := calls
+				req := httptest.NewRequest(http.MethodPost, "/cas", nil)
+				if testCase.authHeader != "" {
+					req.Header.Set("Authorization", testCase.authHeader)
+				}
+
+				rec := httptest.NewRecorder()
+				protected.ServeHTTP(rec, req)
+				if rec.Code != testCase.wantStatus {
+					t.Fatalf("status = %d, want %d", rec.Code, testCase.wantStatus)
+				}
+
+				gotCall := calls > before
+				if gotCall != testCase.wantCall {
+					t.Fatalf("handler called = %v, want %v", gotCall, testCase.wantCall)
+				}
+			},
+		)
+	}
+
+	// Token rotation via Reconfigure immediately applies to RequireBearer.
+	rotatedToken := []byte("rotated-capacity-token")
+	srv.Reconfigure(testSecret, newTestConfig(), rotatedToken, nil)
+
+	oldReq := httptest.NewRequest(http.MethodPost, "/cas", nil)
+	oldReq.Header.Set("Authorization", "Bearer "+string(testCapacityToken))
+	oldRec := httptest.NewRecorder()
+	protected.ServeHTTP(oldRec, oldReq)
+	if oldRec.Code != http.StatusUnauthorized {
+		t.Fatalf("old token after reconfigure = %d, want 401", oldRec.Code)
+	}
+
+	newReq := httptest.NewRequest(http.MethodPost, "/cas", nil)
+	newReq.Header.Set("Authorization", "Bearer "+string(rotatedToken))
+	newRec := httptest.NewRecorder()
+	protected.ServeHTTP(newRec, newReq)
+	if newRec.Code != http.StatusNoContent {
+		t.Fatalf("rotated token after reconfigure = %d, want 204", newRec.Code)
+	}
+
+	// Empty token fails closed.
+	srv.Reconfigure(testSecret, newTestConfig(), nil, nil)
+	closedReq := httptest.NewRequest(http.MethodPost, "/cas", nil)
+	closedReq.Header.Set("Authorization", "Bearer "+string(rotatedToken))
+	closedRec := httptest.NewRecorder()
+	protected.ServeHTTP(closedRec, closedReq)
+	if closedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("empty configured token = %d, want 401", closedRec.Code)
 	}
 }

@@ -5,6 +5,7 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -36,6 +37,18 @@ const (
 	// defaultHostedMacOSConcurrencyLimit is the common personal/Pro GitHub-hosted
 	// macOS concurrent-job limit, used when config does not set one.
 	defaultHostedMacOSConcurrencyLimit = 5
+	// defaultCASMaxBytes caps the host CAS store at 50 GiB when cas.max_bytes
+	// is unset.
+	defaultCASMaxBytes int64 = 50 << 30
+	// defaultCASEvictionInterval sets the periodic background LRU prune cadence.
+	defaultCASEvictionInterval = 10 * time.Minute
+)
+
+var (
+	errNegativeCASEvictionInterval = errors.New(
+		"config: cas.eviction_interval must not be negative",
+	)
+	errCASDirInsideCacheDir = errors.New("config: cas.dir must not be inside tart.cache_dir")
 )
 
 // Config is the broker's runtime configuration.
@@ -98,6 +111,9 @@ type Config struct {
 
 	// Metrics configures periodic host-stats sampling.
 	Metrics MetricsConfig `toml:"metrics"`
+
+	// CAS configures the concurrency-safe LLVM/Xcode compilation cache server.
+	CAS CASConfig `toml:"cas"`
 
 	// Labels are the runner labels every JIT runner registers with. The
 	// self-hosted job in CI targets one of these.
@@ -175,6 +191,24 @@ type MetricsConfig struct {
 	Interval Duration `toml:"interval"`
 	// DiskPath is the root path to measure for disk metrics. Empty defaults to "/".
 	DiskPath string `toml:"disk_path"`
+}
+
+// CASConfig configures the built-in LLVM/Xcode compilation cache service.
+type CASConfig struct {
+	// Enabled controls whether CAS and KV RPC services are mounted. Nil means enabled.
+	Enabled *bool `toml:"enabled"`
+	// ListenAddr binds an optional LAN/bridge HTTP listener (for example ":8081")
+	// so local Tart pool VMs connect over bridge100 without traversing the tunnel.
+	ListenAddr string `toml:"listen_addr"`
+	// Dir is the host directory storing CAS blobs, objects, and KV entries. It
+	// must stay outside tart.cache_dir so VMs cannot write to it over virtiofs.
+	Dir string `toml:"dir"`
+	// MaxBytes caps total on-disk CAS + KV usage. Zero defaults to 50 GiB; a
+	// negative value disables LRU eviction.
+	MaxBytes int64 `toml:"max_bytes"`
+	// EvictionInterval sets how often background LRU eviction scans Dir. Zero
+	// defaults to 10m.
+	EvictionInterval Duration `toml:"eviction_interval"`
 }
 
 // ImageMapping maps a declared macOS and Xcode pair to an approved Cirrus tag.
@@ -330,6 +364,8 @@ func (c *Config) applyDefaults() {
 		*c.Metrics.Enabled = true
 	}
 
+	c.applyCASDefaults()
+
 	if len(c.Labels) == 0 {
 		c.Labels = []string{"self-hosted", "macOS", "ARM64", "agk-local-macos-26"}
 	}
@@ -381,6 +417,10 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: metrics.interval must not be negative")
 	}
 
+	if c.CAS.EvictionInterval < 0 {
+		return errNegativeCASEvictionInterval
+	}
+
 	if !safeCirrusImageTag(c.Tart.BaseImage) {
 		return fmt.Errorf(
 			"config: tart.base_image must be a ghcr.io/cirruslabs/macos-*-xcode:* tag",
@@ -408,6 +448,25 @@ func (c *Config) validate() error {
 		return fmt.Errorf(
 			"config: tart.fast_pull_dir %q must not be inside tart.cache_dir %q (cache_dir is mounted into every VM)",
 			c.Tart.FastPullDir,
+			c.Tart.CacheDir,
+		)
+	}
+
+	if c.Tart.CacheDir != "" && c.CAS.Dir != "" && isWithin(c.CAS.Dir, c.Tart.CacheDir) {
+		slog.Error(
+			"cas dir overlaps tart cache dir",
+			"err",
+			errCASDirInsideCacheDir,
+			"cas_dir",
+			c.CAS.Dir,
+			"cache_dir",
+			c.Tart.CacheDir,
+		)
+
+		return fmt.Errorf(
+			"%w: cas.dir %q, tart.cache_dir %q (cache_dir is mounted into every VM)",
+			errCASDirInsideCacheDir,
+			c.CAS.Dir,
 			c.Tart.CacheDir,
 		)
 	}
@@ -586,4 +645,27 @@ func (c *Config) ReadWebhookCIDRs() ([]*net.IPNet, error) {
 	}
 
 	return nets, nil
+}
+
+func (c *Config) applyCASDefaults() {
+	if c.CAS.Enabled == nil {
+		c.CAS.Enabled = new(bool)
+		*c.CAS.Enabled = true
+	}
+
+	if c.CAS.Dir == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			c.CAS.Dir = filepath.Join(home, "Library", "Caches", "gha-mac-broker", "cas")
+		} else {
+			c.CAS.Dir = filepath.Join(os.TempDir(), "gha-mac-broker-cas")
+		}
+	}
+
+	if c.CAS.MaxBytes == 0 {
+		c.CAS.MaxBytes = defaultCASMaxBytes
+	}
+
+	if c.CAS.EvictionInterval == 0 {
+		c.CAS.EvictionInterval = Duration(defaultCASEvictionInterval)
+	}
 }
