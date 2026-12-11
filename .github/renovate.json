@@ -6,7 +6,7 @@
   "dependencyDashboard": {
     "enabled": false
   },
-  "automerge": true,
+  "automerge": false,
   "automergeType": "pr",
   "automergeStrategy": "squash",
   "platformAutomerge": true,
@@ -15,9 +15,7 @@
     {
       "customType": "regex",
       "managerFilePatterns": [
-        "/^internal/config/config\\.go$/",
-        "/^config\\.example\\.toml$/",
-        "/^internal/install/config\\.example\\.toml$/"
+        "/^internal/config/config\\.go$/"
       ],
       "matchStrings": [
         "\"(?<depName>ghcr\\.io/cirruslabs/macos-tahoe-xcode):(?<currentValue>[0-9]+\\.[0-9]+)\""
@@ -51,6 +49,22 @@
   "prHourlyLimit": 2,
   "prConcurrentLimit": 5,
   "packageRules": [
+    {
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false,
+      "additionalBranchPrefix": "major-"
+    },
+    {
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "digest"
+      ],
+      "automerge": true
+    },
     {
       "groupName": "macos-base-image",
       "matchPackageNames": [

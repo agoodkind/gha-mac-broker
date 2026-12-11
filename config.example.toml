@@ -25,7 +25,7 @@ webhook_cidrs_path  = "/Users/you/.config/gha-mac-broker/github-webhook-cidrs.tx
 
 [tart]
 binary         = "tart"
-base_image     = "ghcr.io/cirruslabs/macos-tahoe-xcode:27.2"
+base_image     = "ghcr.io/cirruslabs/macos-tahoe-xcode:26.5"
 # warm_budget is parsed for compatibility with older configs. runner_count now
 # controls worker capacity.
 warm_budget    = 2
@@ -49,7 +49,7 @@ fast_pull_parallel   = 16
 [[tart.images]]
 macos = "tahoe"
 xcode = "26.5"
-tag   = "ghcr.io/cirruslabs/macos-tahoe-xcode:27.2"
+tag   = "ghcr.io/cirruslabs/macos-tahoe-xcode:26.5"
 
 [maintenance]
 # A shell command run on an interval by a launchd timer the installer provisions.
