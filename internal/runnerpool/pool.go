@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -677,11 +678,22 @@ func (p *Pool) requestBusyRecycle(candidate busyCandidate) {
 	p.cond.Broadcast()
 }
 
-// CancelRun reaps the busy slot bound to a workflow job id, if one is still
-// running. The run id stays as observable status on the slot.
+// CancelRun removes a queued workflow job or cancels its running slot.
+// A zero ID does not identify a specific job.
 func (p *Pool) CancelRun(jobID int64) {
+	if jobID == 0 {
+		return
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	p.queue = slices.DeleteFunc(
+		p.queue,
+		func(job Job) bool {
+			return job.JobID == jobID
+		},
+	)
 
 	for index := range p.states {
 		state := &p.states[index]
