@@ -38,6 +38,10 @@ func (p *stubPool) Status(_ context.Context) (runnerpool.Snapshot, []runnerpool.
 	return runnerpool.Snapshot{Ready: p.ready}, nil
 }
 
+func (*stubPool) JobStarted(int64) {}
+
+func (*stubPool) JobCompleted(int64) {}
+
 func (p *stubPool) CancelRun(jobID int64) { p.cancelled = append(p.cancelled, jobID) }
 
 // TestHTTPServeServesWebhookAndStatusOnInjectedListener proves the injectable

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,8 +76,9 @@ var (
 	errCancelRun = errors.New("runnerpool: cancel run")
 )
 
-// RunnerLister lists GitHub runners for idle VM health checks.
+// RunnerLister checks GitHub jobs and runner registrations.
 type RunnerLister interface {
+	WorkflowJobStatus(ctx context.Context, repo string, jobID int64) (string, error)
 	ListInstalledRepos(ctx context.Context) ([]string, error)
 	ListRunners(ctx context.Context, repo string) ([]ghapp.Runner, error)
 }
@@ -94,6 +94,8 @@ type workerState struct {
 }
 
 type slotState struct {
+	repo         string
+	pickup       *time.Timer
 	boundAt      time.Time
 	busy         bool
 	jobID        int64
@@ -443,6 +445,7 @@ func (p *Pool) snapshotLocked() Snapshot {
 // Reconcile recycles idle VMs that exceed hygiene limits or fail health checks.
 func (p *Pool) Reconcile(ctx context.Context) error {
 	p.reapBusyWorkers(ctx)
+	p.checkQueuedJobs(ctx)
 	candidates := p.idleCandidates()
 	repos, skipRegistrationCheck := p.installedReposForHealth(ctx, candidates)
 	var recycleErrs []error
@@ -661,21 +664,7 @@ func (p *Pool) requestBusyRecycle(candidate busyCandidate) {
 		return
 	}
 
-	state.recycle = true
-	cancel := slot.jobCancel
-	slot.jobCancel = nil
-	if slot.adopted && cancel == nil {
-		state.slots[candidate.slotIndex] = emptySlotState()
-	}
-
-	// Cancel with the recycle cause while holding the lock, so the drain sees the
-	// teardown cause before the worker loop's slot-context cancel can propagate a
-	// plain context.Canceled and race it into a detach.
-	if cancel != nil {
-		cancel(errRecycle)
-	}
-
-	p.cond.Broadcast()
+	p.cancelSlotLocked(state, candidate.slotIndex, errRecycle)
 }
 
 // CancelRun removes a queued workflow job or cancels its running slot.
@@ -688,12 +677,7 @@ func (p *Pool) CancelRun(jobID int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	p.queue = slices.DeleteFunc(
-		p.queue,
-		func(job Job) bool {
-			return job.JobID == jobID
-		},
-	)
+	p.removeQueuedLocked(jobID, "cancelled")
 
 	for index := range p.states {
 		state := &p.states[index]
@@ -703,15 +687,7 @@ func (p *Pool) CancelRun(jobID int64) {
 				continue
 			}
 
-			state.recycle = true
-			if slot.jobCancel != nil {
-				slot.jobCancel(errCancelRun)
-				slot.jobCancel = nil
-			} else if slot.adopted {
-				state.slots[slotIndex] = emptySlotState()
-			}
-
-			p.cond.Broadcast()
+			p.cancelSlotLocked(state, slotIndex, errCancelRun)
 
 			return
 		}
@@ -961,6 +937,7 @@ func (p *Pool) waitForSlotJob(
 			slot.busy = true
 			state.idleSince = time.Time{}
 			slot.boundAt = boundAt
+			slot.repo = job.Repo
 			slot.jobID = job.JobID
 			slot.runID = job.RunID
 			slot.executionID = ""
@@ -969,6 +946,7 @@ func (p *Pool) waitForSlotJob(
 			slot.reapWarnedAt = time.Time{}
 			slot.adopted = false
 			slot.lastErr = nil
+			p.watchPickupLocked(index, slotIndex)
 			slotCount := len(state.slots)
 			p.cond.Broadcast()
 
@@ -1007,15 +985,25 @@ func (p *Pool) finishSlotJob(index int, slotIndex int, vm *broker.WarmVM, err er
 	}
 
 	slot := &state.slots[slotIndex]
-	slot.busy = false
-	slot.boundAt = time.Time{}
-	slot.jobID = 0
-	slot.runID = 0
-	slot.executionID = ""
-	slot.resumeCursor = 0
-	slot.jobCancel = nil
-	slot.reapWarnedAt = time.Time{}
-	slot.adopted = false
+	slog.Info(
+		"runnerpool released slot",
+		"repo",
+		slot.repo,
+		"run_id",
+		slot.runID,
+		"job_id",
+		slot.jobID,
+		"vm",
+		vm.Name,
+		"slot",
+		slotIndex,
+		"bind_age_seconds",
+		bindAgeSeconds(slot.boundAt, p.options.Now()),
+		"err",
+		err,
+	)
+	slot.stopPickup()
+	*slot = emptySlotState()
 	slot.lastErr = err
 	if !workerBusy(*state) {
 		if state.recycle {

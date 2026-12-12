@@ -41,6 +41,8 @@ type pooler interface {
 	Enqueue(ctx context.Context, job runnerpool.Job) error
 	Ready() bool
 	Status(ctx context.Context) (runnerpool.Snapshot, []runnerpool.WorkerView)
+	JobStarted(jobID int64)
+	JobCompleted(jobID int64)
 	CancelRun(jobID int64)
 }
 
@@ -443,66 +445,57 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.InfoContext(
-		r.Context(),
-		"webhook received",
-		"event",
-		r.Header.Get(githubEventHeader),
-		"action",
-		string(payload.Action),
+	event := r.Header.Get(githubEventHeader)
+	logger := slog.With(
+		"delivery_id",
+		r.Header.Get("X-Github-Delivery"),
 		"repo",
 		payload.Repository.FullName,
-		"job_id",
-		payload.WorkflowJob.ID,
-		"labels",
-		payload.WorkflowJob.Labels,
+		"event",
+		event,
+		"action",
+		string(payload.Action),
 	)
-
-	if r.Header.Get(githubEventHeader) == eventPullRequest {
+	if event == eventPullRequest {
+		logger.InfoContext(r.Context(), "webhook received", "pr", payload.PullRequest.Number)
 		s.handlePullRequestClose(w, r, payload)
+
 		return
 	}
 
+	job := payload.WorkflowJob
+	logger = logger.With("run_id", job.RunID, "job_id", job.ID)
+	logger.InfoContext(
+		r.Context(),
+		"webhook received",
+		"labels",
+		job.Labels,
+		"runner",
+		job.RunnerName,
+		"runner_id",
+		job.RunnerID,
+		"status",
+		job.Status,
+		"conclusion",
+		job.Conclusion,
+	)
+
 	switch payload.Action {
 	case webhookActionQueued:
-		s.dispatchJob(w, r, payload, liveConfig)
+		s.dispatchJob(w, r, payload, liveConfig, logger)
 	case webhookActionInProgress:
-		slog.DebugContext(
-			r.Context(),
-			"workflow job in progress",
-			"repo",
-			payload.Repository.FullName,
-			"run_id",
-			payload.WorkflowJob.RunID,
-			"runner",
-			payload.WorkflowJob.RunnerName,
-			"runner_id",
-			payload.WorkflowJob.RunnerID,
-		)
-		if hostedload.IsHostedMacOSJob(payload.WorkflowJob.Labels, liveConfig.cfg.Labels) {
-			s.hostedTracker.MarkInProgress(payload.WorkflowJob.ID)
+		s.pool.JobStarted(job.ID)
+		if hostedload.IsHostedMacOSJob(job.Labels, liveConfig.cfg.Labels) {
+			s.hostedTracker.MarkInProgress(job.ID)
 		}
 
 		w.WriteHeader(http.StatusNoContent)
 	case webhookActionCompleted:
-		slog.DebugContext(
-			r.Context(),
-			"workflow job completed",
-			"repo",
-			payload.Repository.FullName,
-			"run_id",
-			payload.WorkflowJob.RunID,
-			"job_id",
-			payload.WorkflowJob.ID,
-			"status",
-			payload.WorkflowJob.Status,
-			"conclusion",
-			payload.WorkflowJob.Conclusion,
-		)
-		s.hostedTracker.MarkCompleted(payload.WorkflowJob.ID)
-		if payload.WorkflowJob.Conclusion == "cancelled" ||
-			payload.WorkflowJob.Conclusion == "skipped" {
-			s.pool.CancelRun(payload.WorkflowJob.ID)
+		s.hostedTracker.MarkCompleted(job.ID)
+		if job.Conclusion == "cancelled" || job.Conclusion == "skipped" {
+			s.pool.CancelRun(job.ID)
+		} else {
+			s.pool.JobCompleted(job.ID)
 		}
 
 		w.WriteHeader(http.StatusNoContent)
@@ -663,34 +656,19 @@ func (s *Server) dispatchJob(
 	r *http.Request,
 	payload webhookPayload,
 	liveConfig serverConfig,
+	logger *slog.Logger,
 ) {
 	ctx := r.Context()
 	repo := payload.Repository.FullName
 	if !hasLabel(liveConfig.cfg, payload.WorkflowJob.Labels) {
-		slog.InfoContext(
-			ctx,
-			"webhook ignored",
-			"reason",
-			"no matching label",
-			"repo",
-			repo,
-			"labels",
-			payload.WorkflowJob.Labels,
-		)
+		logger.InfoContext(ctx, "webhook ignored", "reason", "no matching label")
 		w.WriteHeader(http.StatusNoContent)
 
 		return
 	}
 
 	if _, resolved := liveConfig.cfg.ResolveImage("", ""); !resolved {
-		slog.WarnContext(
-			ctx,
-			"no default image configured; ignoring pool job",
-			"repo",
-			repo,
-			"run_id",
-			payload.WorkflowJob.RunID,
-		)
+		logger.WarnContext(ctx, "pool job ignored", "reason", "missing default image")
 		w.WriteHeader(http.StatusNoContent)
 
 		return
@@ -702,28 +680,24 @@ func (s *Server) dispatchJob(
 		RunID: payload.WorkflowJob.RunID,
 	}
 	var enqueueErr error
+	added := true
 	if dedupePool, ok := s.pool.(queuesweep.Pool); ok {
-		_, enqueueErr = dedupePool.EnqueueIfAbsent(ctx, job)
+		added, enqueueErr = dedupePool.EnqueueIfAbsent(ctx, job)
 	} else {
 		enqueueErr = s.pool.Enqueue(ctx, job)
 	}
 
 	if enqueueErr != nil {
-		slog.WarnContext(
-			ctx,
-			"runner pool enqueue failed",
-			"err",
-			enqueueErr,
-			"repo",
-			repo,
-			"run_id",
-			payload.WorkflowJob.RunID,
-			"job_id",
-			payload.WorkflowJob.ID,
-		)
+		logger.ErrorContext(ctx, "runner pool enqueue failed", "err", enqueueErr)
 		http.Error(w, "pool unavailable", http.StatusServiceUnavailable)
 
 		return
+	}
+
+	if added {
+		logger.InfoContext(ctx, "runner pool enqueued job")
+	} else {
+		logger.InfoContext(ctx, "runner pool ignored duplicate job")
 	}
 
 	w.WriteHeader(http.StatusAccepted)

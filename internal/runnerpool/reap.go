@@ -9,6 +9,7 @@ import (
 )
 
 type busyCandidate struct {
+	repo      string
 	index     int
 	slotIndex int
 	slotCount int
@@ -21,8 +22,9 @@ type busyCandidate struct {
 
 // reap messages name the reason a busy slot was recycled.
 const (
-	reapPastMaxBindMessage = "runnerpool reaping worker (past max_bind ceiling)"
-	reapNoActiveJobMessage = "runnerpool reaping worker (no active job process)"
+	reapPastMaxBindMessage  = "runnerpool reaping worker (past max_bind ceiling)"
+	reapNoActiveJobMessage  = "runnerpool reaping worker (no active job process)"
+	reapCompletedJobMessage = "runnerpool reaping worker after GitHub job completion"
 )
 
 // runningProbe caches one VM's running-slot map for a single reconcile pass, so
@@ -32,13 +34,8 @@ type runningProbe struct {
 	err     error
 }
 
-// reapBusyWorkers recycles busy slots that have blown past a deadline. MaxBind is
-// an absolute ceiling: a slot bound past it is recycled regardless of running
-// state, so a hung-but-alive runner the guest still reports as running cannot
-// hold its slot forever. Within MaxBind, a slot past the pickup timeout is
-// recycled only when its guest execution is not running, read at most once per
-// VM per pass; a probe error within MaxBind is treated as a possibly-transient
-// blip and the slot is kept until the ceiling.
+// A listener can keep running after GitHub cancels its job. Check both
+// the GitHub job and the guest execution after the pickup timeout.
 func (p *Pool) reapBusyWorkers(ctx context.Context) {
 	candidates := p.busyCandidates()
 	options := p.optionsSnapshot()
@@ -53,12 +50,17 @@ func (p *Pool) reapBusyWorkers(ctx context.Context) {
 			continue
 		}
 
-		if p.prober == nil {
+		pastPickupTimeout := options.PickupTimeout > 0 && bindAge >= options.PickupTimeout
+		if !pastPickupTimeout {
 			continue
 		}
 
-		pastPickupTimeout := options.PickupTimeout > 0 && bindAge >= options.PickupTimeout
-		if !pastPickupTimeout {
+		if p.jobFinished(ctx, candidate) {
+			p.warnAndRequestBusyRecycle(ctx, candidate, bindAge, reapCompletedJobMessage)
+			continue
+		}
+
+		if p.prober == nil {
 			continue
 		}
 
@@ -89,6 +91,40 @@ func (p *Pool) reapBusyWorkers(ctx context.Context) {
 	}
 }
 
+func (p *Pool) jobFinished(ctx context.Context, candidate busyCandidate) bool {
+	if p.github == nil || candidate.repo == "" || candidate.jobID == 0 {
+		return false
+	}
+
+	status, err := p.github.WorkflowJobStatus(ctx, candidate.repo, candidate.jobID)
+	if err != nil {
+		slog.WarnContext(
+			ctx,
+			"runnerpool could not verify job status",
+			"repo",
+			candidate.repo,
+			"job_id",
+			candidate.jobID,
+			"run_id",
+			candidate.runID,
+			"vm",
+			candidate.vm.Name,
+			"slot",
+			candidate.slotIndex,
+			"err",
+			err,
+		)
+
+		return false
+	}
+
+	if status == statusInProgress {
+		p.JobStarted(candidate.jobID)
+	}
+
+	return status == statusCompleted
+}
+
 func (p *Pool) warnAndRequestBusyRecycle(
 	ctx context.Context,
 	candidate busyCandidate,
@@ -102,6 +138,8 @@ func (p *Pool) warnAndRequestBusyRecycle(
 	slog.WarnContext(
 		ctx,
 		message,
+		"repo",
+		candidate.repo,
 		"vm",
 		candidate.vm.Name,
 		"run_id",
@@ -165,6 +203,7 @@ func (p *Pool) busyCandidates() []busyCandidate {
 			candidates = append(
 				candidates,
 				busyCandidate{
+					repo:      slot.repo,
 					index:     index,
 					slotIndex: slotIndex,
 					slotCount: len(state.slots),

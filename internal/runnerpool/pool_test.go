@@ -326,6 +326,10 @@ func newFakeGitHub() *fakeGitHub {
 	}
 }
 
+func (g *fakeGitHub) WorkflowJobStatus(_ context.Context, _ string, _ int64) (string, error) {
+	return "queued", nil
+}
+
 func (g *fakeGitHub) ListInstalledRepos(_ context.Context) ([]string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

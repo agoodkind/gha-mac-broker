@@ -238,6 +238,7 @@ func workerBusy(state workerState) bool {
 
 func resetSlots(slots []slotState) {
 	for index := range slots {
+		slots[index].stopPickup()
 		cancel := slots[index].jobCancel
 		if cancel != nil {
 			// A worker reset is a plain cancellation, so the drain detaches without
@@ -251,6 +252,8 @@ func resetSlots(slots []slotState) {
 
 func emptySlotState() slotState {
 	return slotState{
+		repo:         "",
+		pickup:       nil,
 		boundAt:      time.Time{},
 		busy:         false,
 		jobID:        0,
