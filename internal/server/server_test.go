@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"goodkind.io/gha-mac-broker/internal/cas"
@@ -277,6 +278,57 @@ func TestWebhookBadSignatureReturns401(t *testing.T) {
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", w.Code)
 	}
+}
+
+func TestPoolCompletionRestartsFastSweepAfterLongBuild(t *testing.T) {
+	t.Parallel()
+	synctest.Test(
+		t,
+		func(t *testing.T) {
+			srv := New(
+				testSecret,
+				newTestConfig(),
+				nil,
+				nil,
+				&testPool{ready: true},
+				hostedload.NewTracker(),
+				nil,
+			)
+			capacityRequest(t, srv, "/capacity?repo=owner/self-hosted")
+			if got := srv.queueSweepConfig().Repos; !slices.Equal(
+				got,
+				[]string{"owner/self-hosted"},
+			) {
+				t.Fatalf("initial fast sweep repositories = %v", got)
+			}
+
+			<-time.After(recentRoutedRepoTTL + time.Second)
+			if got := srv.queueSweepConfig().Repos; len(got) != 0 {
+				t.Fatalf("expired routes = %v", got)
+			}
+
+			for _, label := range []string{"ubuntu-latest", "self-hosted"} {
+				body := webhookBodyWithConclusion(
+					"completed",
+					"owner/"+label,
+					[]string{label},
+					42,
+					1007,
+					"success",
+				)
+				if status := postWebhook(t, srv, body).Code; status != http.StatusNoContent {
+					t.Fatalf("completion returned %d", status)
+				}
+			}
+
+			if got := srv.queueSweepConfig().Repos; !slices.Equal(
+				got,
+				[]string{"owner/self-hosted"},
+			) {
+				t.Fatalf("fast sweep repositories = %v", got)
+			}
+		},
+	)
 }
 
 func TestWebhookReportsJobStateToPool(t *testing.T) {

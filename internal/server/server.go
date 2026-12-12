@@ -123,8 +123,8 @@ type statusResponse struct {
 
 const casHTTPTimeout = 60 * time.Second
 
-// recentRoutedRepoTTL bounds how long a repository that probed /capacity stays
-// on the fast 15-second sweep list.
+// Keep checking for follow-up jobs after a pool job outlasts its initial
+// capacity check.
 const recentRoutedRepoTTL = 10 * time.Minute
 
 // Server handles the /webhook, /capacity, /status, and /healthz endpoints.
@@ -465,6 +465,11 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	job := payload.WorkflowJob
 	logger = logger.With("run_id", job.RunID, "job_id", job.ID)
+	if hasLabel(liveConfig.cfg, job.Labels) {
+		s.recordRoutedRepo(payload.Repository.FullName)
+		logger = logger.With("fast_sweep_ttl", recentRoutedRepoTTL)
+	}
+
 	logger.InfoContext(
 		r.Context(),
 		"webhook received",

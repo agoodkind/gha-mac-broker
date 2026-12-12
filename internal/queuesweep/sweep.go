@@ -207,6 +207,21 @@ func processQueuedJob(
 		return false, false
 	}
 
+	if added {
+		slog.InfoContext(
+			ctx,
+			"queuesweep recovered job",
+			"repo",
+			job.Repo,
+			"run_id",
+			job.RunID,
+			"job_id",
+			job.JobID,
+			"queued_age",
+			age,
+		)
+	}
+
 	return added, false
 }
 
