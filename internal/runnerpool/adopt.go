@@ -60,6 +60,8 @@ func (p *Pool) installAdoptedWorkersLocked(adopted []broker.AdoptedVM) {
 			}
 
 			state.slots[binding.SlotIndex] = slotState{
+				repo:         binding.Repo,
+				pickup:       nil,
 				boundAt:      boundAt,
 				busy:         true,
 				jobID:        binding.JobID,
@@ -71,6 +73,7 @@ func (p *Pool) installAdoptedWorkersLocked(adopted []broker.AdoptedVM) {
 				adopted:      true,
 				lastErr:      nil,
 			}
+			p.watchPickupLocked(stateIndex-1, binding.SlotIndex)
 			state.idleSince = time.Time{}
 		}
 	}

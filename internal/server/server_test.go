@@ -7,14 +7,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"goodkind.io/gha-mac-broker/internal/cas"
@@ -29,6 +30,8 @@ type testPool struct {
 	ready      bool
 	enqueueErr error
 	enqueued   []runnerpool.Job
+	started    []int64
+	completed  []int64
 	cancelled  []int64
 	snapshot   runnerpool.Snapshot
 	workers    []runnerpool.WorkerView
@@ -87,6 +90,18 @@ func (p *testPool) Status(_ context.Context) (runnerpool.Snapshot, []runnerpool.
 	return p.snapshot, append([]runnerpool.WorkerView(nil), p.workers...)
 }
 
+func (p *testPool) JobStarted(jobID int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.started = append(p.started, jobID)
+}
+
+func (p *testPool) JobCompleted(jobID int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.completed = append(p.completed, jobID)
+}
+
 func (p *testPool) CancelRun(jobID int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -98,13 +113,6 @@ func (p *testPool) Jobs() []runnerpool.Job {
 	defer p.mu.Unlock()
 
 	return append([]runnerpool.Job(nil), p.enqueued...)
-}
-
-func (p *testPool) CancelledJobs() []int64 {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	return append([]int64(nil), p.cancelled...)
 }
 
 type fakeStatsProvider struct {
@@ -272,74 +280,113 @@ func TestWebhookBadSignatureReturns401(t *testing.T) {
 	}
 }
 
-func TestWebhookNonQueuedReturns204(t *testing.T) {
-	pool := &testPool{}
-	srv := New(testSecret, newTestConfig(), nil, nil, pool, hostedload.NewTracker(), nil)
-	body := webhookBody("in_progress", "owner/repo", []string{"self-hosted"}, 42)
-	w := postWebhook(t, srv, body)
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("expected 204 for non-queued, got %d", w.Code)
-	}
+func TestPoolCompletionRestartsFastSweepAfterLongBuild(t *testing.T) {
+	t.Parallel()
+	synctest.Test(
+		t,
+		func(t *testing.T) {
+			srv := New(
+				testSecret,
+				newTestConfig(),
+				nil,
+				nil,
+				&testPool{ready: true},
+				hostedload.NewTracker(),
+				nil,
+			)
+			capacityRequest(t, srv, "/capacity?repo=owner/self-hosted")
+			if got := srv.queueSweepConfig().Repos; !slices.Equal(
+				got,
+				[]string{"owner/self-hosted"},
+			) {
+				t.Fatalf("initial fast sweep repositories = %v", got)
+			}
 
-	if got := len(pool.Jobs()); got != 0 {
-		t.Fatalf("enqueued jobs = %d, want 0", got)
-	}
-}
+			<-time.After(recentRoutedRepoTTL + time.Second)
+			if got := srv.queueSweepConfig().Repos; len(got) != 0 {
+				t.Fatalf("expired routes = %v", got)
+			}
 
-func TestWebhookCompletedCancelsCancelledAndSkippedJobs(t *testing.T) {
-	pool := &testPool{}
-	srv := New(testSecret, newTestConfig(), nil, nil, pool, hostedload.NewTracker(), nil)
-	testCases := []struct {
-		name       string
-		runID      int64
-		jobID      int64
-		conclusion string
-		wantJobs   []int64
-	}{
-		{
-			name:       "cancelled",
-			runID:      42,
-			jobID:      1001,
-			conclusion: "cancelled",
-			wantJobs:   []int64{1001},
-		},
-		{
-			name:       "skipped",
-			runID:      42,
-			jobID:      1002,
-			conclusion: "skipped",
-			wantJobs:   []int64{1001, 1002},
-		},
-		{
-			name:       "success",
-			runID:      42,
-			jobID:      1003,
-			conclusion: "success",
-			wantJobs:   []int64{1001, 1002},
-		},
-		{name: "empty", runID: 42, jobID: 1004, conclusion: "", wantJobs: []int64{1001, 1002}},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(
-			testCase.name,
-			func(t *testing.T) {
+			for _, label := range []string{"ubuntu-latest", "self-hosted"} {
 				body := webhookBodyWithConclusion(
 					"completed",
+					"owner/"+label,
+					[]string{label},
+					42,
+					1007,
+					"success",
+				)
+				if status := postWebhook(t, srv, body).Code; status != http.StatusNoContent {
+					t.Fatalf("completion returned %d", status)
+				}
+			}
+
+			if got := srv.queueSweepConfig().Repos; !slices.Equal(
+				got,
+				[]string{"owner/self-hosted"},
+			) {
+				t.Fatalf("fast sweep repositories = %v", got)
+			}
+		},
+	)
+}
+
+func TestWebhookReportsJobStateToPool(t *testing.T) {
+	const jobID = 1001
+	for _, tc := range []struct {
+		action     string
+		conclusion string
+		started    []int64
+		completed  []int64
+		cancelled  []int64
+	}{
+		{action: "in_progress", started: []int64{jobID}},
+		{action: "completed", conclusion: "cancelled", cancelled: []int64{jobID}},
+		{action: "completed", conclusion: "skipped", cancelled: []int64{jobID}},
+		{action: "completed", conclusion: "success", completed: []int64{jobID}},
+		{action: "completed", conclusion: "failure", completed: []int64{jobID}},
+		{action: "completed", completed: []int64{jobID}},
+	} {
+		t.Run(
+			tc.action+"/"+tc.conclusion,
+			func(t *testing.T) {
+				pool := &testPool{}
+				srv := New(
+					testSecret,
+					newTestConfig(),
+					nil,
+					nil,
+					pool,
+					hostedload.NewTracker(),
+					nil,
+				)
+				body := webhookBodyWithConclusion(
+					tc.action,
 					"owner/repo",
 					[]string{"self-hosted"},
-					testCase.runID,
-					testCase.jobID,
-					testCase.conclusion,
+					42,
+					jobID,
+					tc.conclusion,
 				)
 				w := postWebhook(t, srv, body)
 				if w.Code != http.StatusNoContent {
 					t.Fatalf("status = %d, want 204", w.Code)
 				}
 
-				gotJobs := pool.CancelledJobs()
-				if fmt.Sprint(gotJobs) != fmt.Sprint(testCase.wantJobs) {
-					t.Fatalf("cancelled jobs = %v, want %v", gotJobs, testCase.wantJobs)
+				if got := len(pool.Jobs()); got != 0 {
+					t.Fatalf("enqueued jobs = %d, want 0", got)
+				}
+
+				if !slices.Equal(pool.started, tc.started) {
+					t.Fatalf("started jobs = %v, want %v", pool.started, tc.started)
+				}
+
+				if !slices.Equal(pool.completed, tc.completed) {
+					t.Fatalf("completed jobs = %v, want %v", pool.completed, tc.completed)
+				}
+
+				if !slices.Equal(pool.cancelled, tc.cancelled) {
+					t.Fatalf("cancelled jobs = %v, want %v", pool.cancelled, tc.cancelled)
 				}
 			},
 		)

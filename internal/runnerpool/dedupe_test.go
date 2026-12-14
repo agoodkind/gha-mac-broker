@@ -3,7 +3,52 @@ package runnerpool
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 )
+
+func TestCancelRunSkipsQueuedJobAndPreservesOrder(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(
+		t,
+		func(t *testing.T) {
+			jobs := []Job{
+				{Repo: "owner/first", JobID: 1, RunID: 10},
+				{Repo: "owner/canceled", JobID: 2, RunID: 10},
+				{Repo: "owner/unknown", JobID: 0, RunID: 11},
+				{Repo: "owner/last", JobID: 3, RunID: 12},
+			}
+			runner := newFakeRunner(len(jobs))
+			pool := New(Options{RunnerCount: 1}, newFakeWarmer(), runner, nil, nil)
+
+			for _, job := range jobs {
+				if err := pool.Enqueue(t.Context(), job); err != nil {
+					t.Fatalf("Enqueue(%d): %v", job.JobID, err)
+				}
+			}
+
+			pool.CancelRun(0)
+			pool.CancelRun(99)
+			pool.CancelRun(2)
+
+			pool.Start(t.Context())
+			defer pool.Shutdown(t.Context())
+			synctest.Wait()
+
+			calls := runner.Calls()
+			want := []string{"owner/first", "owner/unknown", "owner/last"}
+			if len(calls) != len(want) {
+				t.Fatalf("runner calls = %v, want repos %v", calls, want)
+			}
+
+			for i, repo := range want {
+				if calls[i].Repo != repo {
+					t.Fatalf("call %d repo = %q, want %q", i, calls[i].Repo, repo)
+				}
+			}
+		},
+	)
+}
 
 func TestEnqueueIfAbsentDeduplicatesQueuedAndActiveJobs(t *testing.T) {
 	t.Parallel()

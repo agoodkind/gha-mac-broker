@@ -271,6 +271,7 @@ func (p *Pool) recycleWorkerFreeingSlot(index int, slotIndex int, vm *broker.War
 		return
 	}
 
+	state.slots[slotIndex].stopPickup()
 	slot := emptySlotState()
 	slot.lastErr = err
 	state.slots[slotIndex] = slot
