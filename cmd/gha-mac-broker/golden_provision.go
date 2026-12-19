@@ -363,6 +363,7 @@ func extractRunnerTarball(ctx context.Context, gzStream io.Reader, destDir strin
 	defer func() { _ = gzipReader.Close() }()
 	tarReader := tar.NewReader(gzipReader)
 
+	cleanDest := filepath.Clean(destDir)
 	for {
 		header, err := tarReader.Next()
 		if errors.Is(err, io.EOF) {
@@ -374,35 +375,38 @@ func extractRunnerTarball(ctx context.Context, gzStream io.Reader, destDir strin
 			return fmt.Errorf("golden-provision: read runner tar: %w", err)
 		}
 
-		target, err := safeJoin(ctx, destDir, header.Name)
+		if filepath.Clean(header.Name) == "." {
+			continue
+		}
+
+		target, err := safeJoin(ctx, cleanDest, header.Name)
 		if err != nil {
 			return err
 		}
 
-		if err := extractTarEntry(ctx, tarReader, header, destDir, target); err != nil {
+		if err := extractTarEntry(ctx, tarReader, header, cleanDest, target); err != nil {
 			return err
 		}
 	}
-}
-
-// withinDest reports whether path stays inside destDir, so an entry or link
-// target that escapes the runner directory is rejected.
-func withinDest(destDir, path string) bool {
-	rel, err := filepath.Rel(destDir, path)
-	if err != nil {
-		return false
-	}
-
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
 // safeJoin joins name onto destDir and rejects any result that escapes destDir,
 // so a crafted tar entry cannot write outside the runner directory.
 func safeJoin(ctx context.Context, destDir, name string) (string, error) {
-	target := filepath.Join(destDir, name)
-	if !withinDest(destDir, target) {
+	cleanDest := filepath.Clean(destDir)
+	cleanName := filepath.Clean(name)
+	if filepath.IsAbs(cleanName) || cleanName == ".." ||
+		strings.HasPrefix(cleanName, ".."+string(os.PathSeparator)) {
 		escapeErr := fmt.Errorf("tar entry %q escapes runner dir", name)
-		slog.ErrorContext(ctx, "tar entry escapes runner dir", "err", escapeErr, "dir", destDir)
+		slog.ErrorContext(ctx, "tar entry escapes runner dir", "err", escapeErr, "dir", cleanDest)
+
+		return "", fmt.Errorf("golden-provision: %w", escapeErr)
+	}
+
+	target := filepath.Join(cleanDest, cleanName)
+	if !strings.HasPrefix(target, cleanDest+string(os.PathSeparator)) {
+		escapeErr := fmt.Errorf("tar entry %q escapes runner dir", name)
+		slog.ErrorContext(ctx, "tar entry escapes runner dir", "err", escapeErr, "dir", cleanDest)
 
 		return "", fmt.Errorf("golden-provision: %w", escapeErr)
 	}
@@ -495,8 +499,15 @@ func writeTarSymlink(ctx context.Context, destDir, target, linkname string) erro
 		return rejectEscapingLink(ctx, "symlink", target, linkname)
 	}
 
+	cleanDest := filepath.Clean(destDir)
+	destPrefix := cleanDest + string(os.PathSeparator)
 	resolved := filepath.Clean(filepath.Join(filepath.Dir(target), linkname))
-	if !withinDest(destDir, resolved) {
+	if !strings.HasPrefix(resolved, destPrefix) {
+		return rejectEscapingLink(ctx, "symlink", target, linkname)
+	}
+
+	relTarget, err := filepath.Rel(filepath.Dir(target), resolved)
+	if err != nil || filepath.IsAbs(relTarget) {
 		return rejectEscapingLink(ctx, "symlink", target, linkname)
 	}
 
@@ -506,7 +517,7 @@ func writeTarSymlink(ctx context.Context, destDir, target, linkname string) erro
 	}
 
 	_ = os.Remove(target)
-	if err := os.Symlink(linkname, target); err != nil {
+	if err := os.Symlink(relTarget, target); err != nil {
 		slog.ErrorContext(ctx, "create symlink failed", "err", err, "target", target)
 		return fmt.Errorf("golden-provision: symlink %s: %w", target, err)
 	}
@@ -522,8 +533,10 @@ func writeTarHardlink(ctx context.Context, destDir, target, linkname string) err
 		return rejectEscapingLink(ctx, "hardlink", target, linkname)
 	}
 
-	source := filepath.Clean(filepath.Join(destDir, linkname))
-	if !withinDest(destDir, source) {
+	cleanDest := filepath.Clean(destDir)
+	destPrefix := cleanDest + string(os.PathSeparator)
+	source := filepath.Clean(filepath.Join(cleanDest, linkname))
+	if !strings.HasPrefix(source, destPrefix) {
 		return rejectEscapingLink(ctx, "hardlink", target, linkname)
 	}
 
