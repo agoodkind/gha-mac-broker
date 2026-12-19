@@ -14,9 +14,19 @@ import (
 	"syscall"
 )
 
+var errTarPathEscape = errors.New("escapes runner dir")
+
 // ExtractRunnerTarball extracts a gzip-compressed tar stream into destDir.
-// Every entry and link target is verified against the cleaned destination root
-// before any filesystem operation runs, and regular files open with O_NOFOLLOW.
+//
+// Every entry path, symlink target, and hardlink source is validated against
+// the cleaned destination root before any filesystem operation runs, and
+// regular files open with O_NOFOLLOW.
+//
+// Example:
+//
+//	if err := golden.ExtractRunnerTarball(ctx, gzStream, destDir, 0o755); err != nil {
+//		return err
+//	}
 func ExtractRunnerTarball(
 	ctx context.Context,
 	gzStream io.Reader,
@@ -26,12 +36,14 @@ func ExtractRunnerTarball(
 	cleanDest := filepath.Clean(destDir)
 	if err := os.MkdirAll(cleanDest, dirMode); err != nil {
 		slog.ErrorContext(ctx, "create runner dir failed", "err", err, "dir", cleanDest)
+
 		return fmt.Errorf("golden-provision: create runner dir %s: %w", cleanDest, err)
 	}
 
 	gzipReader, err := gzip.NewReader(gzStream)
 	if err != nil {
 		slog.ErrorContext(ctx, "open runner gzip failed", "err", err)
+
 		return fmt.Errorf("golden-provision: open runner gzip: %w", err)
 	}
 
@@ -46,6 +58,7 @@ func ExtractRunnerTarball(
 
 		if err != nil {
 			slog.ErrorContext(ctx, "read runner tar failed", "err", err)
+
 			return fmt.Errorf("golden-provision: read runner tar: %w", err)
 		}
 
@@ -69,7 +82,7 @@ func safeJoin(ctx context.Context, destDir, name string) (string, error) {
 	cleanName := filepath.Clean(name)
 	if filepath.IsAbs(cleanName) || cleanName == ".." ||
 		strings.HasPrefix(cleanName, ".."+string(os.PathSeparator)) {
-		escapeErr := fmt.Errorf("tar entry %q escapes runner dir", name)
+		escapeErr := fmt.Errorf("tar entry %q: %w", name, errTarPathEscape)
 		slog.ErrorContext(ctx, "tar entry escapes runner dir", "err", escapeErr, "dir", cleanDest)
 
 		return "", fmt.Errorf("golden-provision: %w", escapeErr)
@@ -77,7 +90,7 @@ func safeJoin(ctx context.Context, destDir, name string) (string, error) {
 
 	target := filepath.Join(cleanDest, cleanName)
 	if !strings.HasPrefix(target, cleanDest+string(os.PathSeparator)) {
-		escapeErr := fmt.Errorf("tar entry %q escapes runner dir", name)
+		escapeErr := fmt.Errorf("tar entry %q: %w", name, errTarPathEscape)
 		slog.ErrorContext(ctx, "tar entry escapes runner dir", "err", escapeErr, "dir", cleanDest)
 
 		return "", fmt.Errorf("golden-provision: %w", escapeErr)
@@ -99,6 +112,7 @@ func extractTarEntry(
 	case tar.TypeDir:
 		if err := os.MkdirAll(target, entryMode); err != nil {
 			slog.ErrorContext(ctx, "create tar dir failed", "err", err, "target", target)
+
 			return fmt.Errorf("golden-provision: create dir %s: %w", target, err)
 		}
 
@@ -132,12 +146,14 @@ func writeTarRegular(
 ) error {
 	if err := os.MkdirAll(filepath.Dir(target), dirMode); err != nil {
 		slog.ErrorContext(ctx, "create tar parent failed", "err", err, "target", target)
+
 		return fmt.Errorf("golden-provision: create parent of %s: %w", target, err)
 	}
 
 	file, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW, mode)
 	if err != nil {
 		slog.ErrorContext(ctx, "create tar file failed", "err", err, "target", target)
+
 		return fmt.Errorf("golden-provision: create %s: %w", target, err)
 	}
 
@@ -150,6 +166,7 @@ func writeTarRegular(
 
 	if err := file.Close(); err != nil {
 		slog.ErrorContext(ctx, "close tar file failed", "err", err, "target", target)
+
 		return fmt.Errorf("golden-provision: close %s: %w", target, err)
 	}
 
@@ -181,12 +198,14 @@ func writeTarSymlink(
 
 	if err := os.MkdirAll(filepath.Dir(target), dirMode); err != nil {
 		slog.ErrorContext(ctx, "create symlink parent failed", "err", err, "target", target)
+
 		return fmt.Errorf("golden-provision: create parent of %s: %w", target, err)
 	}
 
 	_ = os.Remove(target)
 	if err := os.Symlink(relTarget, target); err != nil {
 		slog.ErrorContext(ctx, "create symlink failed", "err", err, "target", target)
+
 		return fmt.Errorf("golden-provision: symlink %s: %w", target, err)
 	}
 
@@ -213,12 +232,14 @@ func writeTarHardlink(
 
 	if err := os.MkdirAll(filepath.Dir(target), dirMode); err != nil {
 		slog.ErrorContext(ctx, "create hardlink parent failed", "err", err, "target", target)
+
 		return fmt.Errorf("golden-provision: create parent of %s: %w", target, err)
 	}
 
 	_ = os.Remove(target)
 	if err := os.Link(source, target); err != nil {
 		slog.ErrorContext(ctx, "create hardlink failed", "err", err, "target", target)
+
 		return fmt.Errorf("golden-provision: hardlink %s: %w", target, err)
 	}
 
@@ -226,7 +247,7 @@ func writeTarHardlink(
 }
 
 func rejectEscapingLink(ctx context.Context, kind, target, linkname string) error {
-	escapeErr := fmt.Errorf("%s entry %q -> %q escapes runner dir", kind, target, linkname)
+	escapeErr := fmt.Errorf("%s entry %q -> %q: %w", kind, target, linkname, errTarPathEscape)
 	slog.ErrorContext(ctx, "tar link escapes runner dir", "err", escapeErr, "kind", kind)
 
 	return fmt.Errorf("golden-provision: %w", escapeErr)

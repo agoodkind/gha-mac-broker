@@ -344,7 +344,13 @@ func downloadRunnerTarball(ctx context.Context, version string) (io.ReadCloser, 
 
 // extractRunnerTarball extracts a gzip-compressed tar stream into destDir.
 func extractRunnerTarball(ctx context.Context, gzStream io.Reader, destDir string) error {
-	return golden.ExtractRunnerTarball(ctx, gzStream, destDir, bakedDirMode)
+	if err := golden.ExtractRunnerTarball(ctx, gzStream, destDir, bakedDirMode); err != nil {
+		slog.ErrorContext(ctx, "extract runner tarball failed", "err", err, "dir", destDir)
+
+		return fmt.Errorf("golden-provision: extract runner tarball: %w", err)
+	}
+
+	return nil
 }
 
 // installBakedBinary copies the source binary to dest mode 0755, then clears its
