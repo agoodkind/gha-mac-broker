@@ -66,6 +66,9 @@ type ProxyOptions struct {
 // Proxy bridges local gRPC-over-UDS calls from Apple's libToolchainCASPlugin
 // to a remote gha-mac-broker CAS HTTP endpoint.
 type Proxy struct {
+	identity  Identity
+	reports   *reporter
+	scopes    *scopePool
 	casClient casprotoconnect.CASDBServiceClient
 	kvClient  kvprotoconnect.KeyValueDBClient
 	fallback  *Store
@@ -91,6 +94,10 @@ var (
 //		return err
 //	}
 func NewProxy(opts ProxyOptions) (*Proxy, error) {
+	return newClientProxy(opts, proxyID())
+}
+
+func newClientProxy(opts ProxyOptions, identity Identity) (*Proxy, error) {
 	if strings.TrimSpace(opts.UpstreamURL) == "" {
 		return nil, errUpstreamURLRequired
 	}
@@ -110,6 +117,7 @@ func NewProxy(opts ProxyOptions) (*Proxy, error) {
 	}
 
 	var interceptors []connect.ClientInterceptor
+	interceptors = append(interceptors, identify(identity))
 	if opts.BearerToken != "" {
 		interceptors = append(
 			interceptors,
@@ -137,6 +145,9 @@ func NewProxy(opts ProxyOptions) (*Proxy, error) {
 	}
 
 	return &Proxy{
+		identity:  identity,
+		scopes:    new(scopePool),
+		reports:   newReporter(opts, httpClient, identity),
 		casClient: casprotoconnect.NewCASDBServiceClient(rpcClient),
 		kvClient:  kvprotoconnect.NewKeyValueDBClient(rpcClient),
 		fallback:  fallbackStore,
@@ -179,7 +190,10 @@ func ServeProxy(ctx context.Context, opts ProxyOptions) error {
 		_ = os.Remove(opts.SocketPath)
 	}()
 
+	defer proxy.scopes.close()
 	httpSrv := newProxyHTTPServer(ctx, proxy)
+	proxy.scopes.opts = opts
+
 	if opts.ReadyFile != "" {
 		if err := writeReadyFile(ctx, opts.ReadyFile, opts.SocketPath); err != nil {
 			slog.ErrorContext(
@@ -283,7 +297,9 @@ func (p *Proxy) Put(
 			refs = append(refs, ref.GetId())
 		}
 
-		if casID, fbErr := p.fallback.PutObject(blobBytes, refs); fbErr == nil {
+		casID, fbErr := p.fallback.PutObject(blobBytes, refs)
+		p.reports.write(fbErr)
+		if fbErr == nil {
 			return &casproto.CASPutResponse{
 				Contents: &casproto.CASPutResponse_CasId{
 					CasId: &casproto.CASDataID{Id: casID},
@@ -307,7 +323,7 @@ func (p *Proxy) Put(
 //
 // Example:
 //
-//	resp, err := proxy.Get(ctx, &casproto.CASGetRequest{CasId: id})
+//	resp, err := proxy.Get(ctx, &casproto.CASGetRequest{CasId: identity})
 //	if err == nil && resp.GetOutcome() == casproto.CASGetResponse_SUCCESS {
 //		fmt.Println(len(resp.GetData().GetBlob().GetData()))
 //	}
@@ -337,8 +353,9 @@ func (p *Proxy) Get(
 	}
 
 	if p.fallback != nil {
-		if obj, found, fbErr := p.fallback.GetObject(req.GetCasId().GetId()); fbErr == nil &&
-			found {
+		obj, found, fbErr := p.fallback.GetObject(req.GetCasId().GetId())
+		p.reports.read(found, fbErr)
+		if fbErr == nil && found {
 			return &casproto.CASGetResponse{
 				Outcome:  casproto.CASGetResponse_SUCCESS,
 				Contents: &casproto.CASGetResponse_Data{Data: obj},
@@ -395,7 +412,9 @@ func (p *Proxy) Save(
 
 	slog.WarnContext(ctx, "cas proxy upstream save failed", "err", rpcErr)
 	if p.fallback != nil {
-		if casID, fbErr := p.fallback.SaveBlob(blobBytes); fbErr == nil {
+		casID, fbErr := p.fallback.SaveBlob(blobBytes)
+		p.reports.write(fbErr)
+		if fbErr == nil {
 			return &casproto.CASSaveResponse{
 				Contents: &casproto.CASSaveResponse_CasId{
 					CasId: &casproto.CASDataID{Id: casID},
@@ -418,7 +437,7 @@ func (p *Proxy) Save(
 //
 // Example:
 //
-//	resp, err := proxy.Load(ctx, &casproto.CASLoadRequest{CasId: id})
+//	resp, err := proxy.Load(ctx, &casproto.CASLoadRequest{CasId: identity})
 //	if err == nil && resp.GetOutcome() == casproto.CASLoadResponse_SUCCESS {
 //		fmt.Println(len(resp.GetData().GetBlob().GetData()))
 //	}
@@ -448,8 +467,9 @@ func (p *Proxy) Load(
 	}
 
 	if p.fallback != nil {
-		if data, found, fbErr := p.fallback.LoadBlob(req.GetCasId().GetId()); fbErr == nil &&
-			found {
+		data, found, fbErr := p.fallback.LoadBlob(req.GetCasId().GetId())
+		p.reports.read(found, fbErr)
+		if fbErr == nil && found {
 			return &casproto.CASLoadResponse{
 				Outcome: casproto.CASLoadResponse_SUCCESS,
 				Contents: &casproto.CASLoadResponse_Data{
@@ -486,6 +506,8 @@ func (p *Proxy) GetValue(
 ) (*kvproto.GetValueResponse, error) {
 	resp, rpcErr := p.kvClient.GetValue(ctx, req)
 	if rpcErr == nil && resp.GetOutcome() == kvproto.GetValueResponse_SUCCESS {
+		p.reports.observations.record(req.GetKey(), remoteHit)
+
 		return resp, nil
 	}
 
@@ -494,13 +516,19 @@ func (p *Proxy) GetValue(
 	}
 
 	if p.fallback != nil {
-		if val, found, fbErr := p.fallback.GetValue(req.GetKey()); fbErr == nil && found {
+		val, found, fbErr := p.fallback.GetValue(req.GetKey())
+		p.reports.read(found, fbErr)
+		if fbErr == nil && found {
+			p.reports.observations.record(req.GetKey(), fallbackHit)
+
 			return &kvproto.GetValueResponse{
 				Outcome:  kvproto.GetValueResponse_SUCCESS,
 				Contents: &kvproto.GetValueResponse_Value{Value: val},
 			}, nil
 		}
 	}
+
+	p.reports.observations.record(req.GetKey(), uncertainHit)
 
 	return &kvproto.GetValueResponse{
 		Outcome:  kvproto.GetValueResponse_KEY_NOT_FOUND,
@@ -531,7 +559,7 @@ func (p *Proxy) PutValue(
 
 	slog.WarnContext(ctx, "cas proxy upstream kv put failed", "err", rpcErr)
 	if p.fallback != nil && req.GetValue() != nil {
-		_ = p.fallback.PutValue(req.GetKey(), req.GetValue())
+		p.reports.write(p.fallback.PutValue(req.GetKey(), req.GetValue()))
 	}
 
 	// Swallow transient upstream write failures so the local compilation succeeds.
@@ -591,6 +619,9 @@ func newProxyHTTPServer(ctx context.Context, proxy *Proxy) *http.Server {
 	kvprotoconnect.RegisterKeyValueDBHandler(connectSrv, proxy)
 	connecthttp.Mount(mux, connectSrv, connecthttp.WithReadMaxBytes(DefaultMaxMessageBytes))
 
+	mux.HandleFunc("POST /cas/observe", proxy.reports.observations.begin)
+	mux.HandleFunc("POST "+ReportPath, proxy.reports.submit)
+	mux.HandleFunc("POST /cas/scope", proxy.scope)
 	httpSrv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: proxyReadHeaderTimeout,

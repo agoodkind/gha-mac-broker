@@ -12,6 +12,7 @@ import (
 	"goodkind.io/gha-mac-broker/internal/casproto/casprotoconnect"
 	"goodkind.io/gha-mac-broker/internal/kvproto"
 	"goodkind.io/gha-mac-broker/internal/kvproto/kvprotoconnect"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -70,7 +71,9 @@ func NewHTTPHandler(store *Store) http.Handler {
 	kvprotoconnect.RegisterKeyValueDBHandler(srv, handler)
 	connecthttp.Mount(mux, srv, connecthttp.WithReadMaxBytes(DefaultMaxMessageBytes))
 
-	return mux
+	mux.HandleFunc("POST "+ReportPath, store.report)
+
+	return withIdentity(mux)
 }
 
 // ServicePrefixes returns the HTTP path prefixes handled by CASDBService and
@@ -84,7 +87,7 @@ func NewHTTPHandler(store *Store) http.Handler {
 //		mux.Handle(prefix, authMiddleware(casHandler))
 //	}
 func ServicePrefixes() []string {
-	return []string{casServicePrefix, kvServicePrefix}
+	return []string{casServicePrefix, kvServicePrefix, ReportPath}
 }
 
 // Put stores a CAS object (inline blob plus references) and returns its
@@ -120,7 +123,11 @@ func (h *Handler) Put(
 		refs = append(refs, ref.GetId())
 	}
 
-	casID, storeErr := h.store.PutObject(blobBytes, refs)
+	client := h.store.client(ctx)
+	item := &upload{repo: client.identity.Repository, duplicate: false}
+	casID, storeErr := h.store.putObject(item, blobBytes, refs)
+	h.store.objects.write(len(blobBytes), item, storeErr)
+	client.objects.write(len(blobBytes), item, storeErr)
 	if storeErr != nil {
 		slog.WarnContext(ctx, "cas put failed", "err", storeErr)
 
@@ -161,6 +168,9 @@ func (h *Handler) Get(
 	}
 
 	obj, found, err := h.store.GetObject(req.GetCasId().GetId())
+	size := len(obj.GetBlob().GetData())
+	h.store.objects.read(found, size, err)
+	h.store.client(ctx).objects.read(found, size, err)
 	if err != nil {
 		slog.WarnContext(ctx, "cas get failed", "err", err)
 
@@ -214,7 +224,11 @@ func (h *Handler) Save(
 		return nil, err
 	}
 
-	casID, storeErr := h.store.SaveBlob(blobBytes)
+	client := h.store.client(ctx)
+	item := &upload{repo: client.identity.Repository, duplicate: false}
+	casID, storeErr := h.store.saveBlob(item, blobBytes)
+	h.store.blobs.write(len(blobBytes), item, storeErr)
+	client.blobs.write(len(blobBytes), item, storeErr)
 	if storeErr != nil {
 		slog.WarnContext(ctx, "cas save failed", "err", storeErr)
 
@@ -255,6 +269,9 @@ func (h *Handler) Load(
 	}
 
 	data, found, err := h.store.LoadBlob(req.GetCasId().GetId())
+	size := len(data)
+	h.store.blobs.read(found, size, err)
+	h.store.client(ctx).blobs.read(found, size, err)
 	if err != nil {
 		slog.WarnContext(ctx, "cas load failed", "err", err)
 
@@ -300,6 +317,13 @@ func (h *Handler) GetValue(
 	req *kvproto.GetValueRequest,
 ) (*kvproto.GetValueResponse, error) {
 	val, found, err := h.store.GetValue(req.GetKey())
+	// GitHub runners probe the endpoint with an empty action key.
+	if len(req.GetKey()) > 0 {
+		size := proto.Size(val)
+		h.store.actions.read(found, size, err)
+		h.store.client(ctx).actions.read(found, size, err)
+	}
+
 	if err != nil {
 		slog.WarnContext(ctx, "kv get failed", "err", err)
 
@@ -348,7 +372,12 @@ func (h *Handler) PutValue(
 		return nil, fmt.Errorf("kv put: %w", err)
 	}
 
-	if err := h.store.PutValue(req.GetKey(), req.GetValue()); err != nil {
+	client := h.store.client(ctx)
+	item := &upload{repo: client.identity.Repository, duplicate: false}
+	err := h.store.putValue(item, req.GetKey(), req.GetValue())
+	h.store.actions.write(proto.Size(req.GetValue()), item, err)
+	client.actions.write(proto.Size(req.GetValue()), item, err)
+	if err != nil {
 		slog.WarnContext(ctx, "kv put failed", "err", err)
 
 		return &kvproto.PutValueResponse{

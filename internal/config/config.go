@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -195,6 +196,10 @@ type MetricsConfig struct {
 
 // CASConfig configures the built-in LLVM/Xcode compilation cache service.
 type CASConfig struct {
+	// RepositoryBytes limits storage charged to each configured owner/repository.
+	RepositoryBytes map[string]int64 `toml:"repository_bytes"`
+	// ClientTokens maps client labels to files containing separate CAS credentials.
+	ClientTokens map[string]string `toml:"client_tokens"`
 	// Enabled controls whether CAS and KV RPC services are mounted. Nil means enabled.
 	Enabled *bool `toml:"enabled"`
 	// ListenAddr binds an optional LAN/bridge HTTP listener (for example ":8081")
@@ -209,6 +214,29 @@ type CASConfig struct {
 	// EvictionInterval sets how often background LRU eviction scans Dir. Zero
 	// defaults to 10m.
 	EvictionInterval Duration `toml:"eviction_interval"`
+}
+
+var (
+	repoName       = regexp.MustCompile(`^[a-z0-9_.-]{1,100}/[a-z0-9_.-]{1,100}$`)
+	errQuotaConfig = errors.New(
+		"cas.repository_bytes requires a lowercase owner/repository and a positive limit",
+	)
+)
+
+func (c CASConfig) validate() error {
+	if c.EvictionInterval < 0 {
+		return errNegativeCASEvictionInterval
+	}
+
+	for repo, limit := range c.RepositoryBytes {
+		if limit <= 0 || !repoName.MatchString(repo) {
+			slog.Error("cas quota invalid", "repository", repo, "err", errQuotaConfig)
+
+			return fmt.Errorf("%w: %q", errQuotaConfig, repo)
+		}
+	}
+
+	return nil
 }
 
 // ImageMapping maps a declared macOS and Xcode pair to an approved Cirrus tag.
@@ -417,8 +445,8 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: metrics.interval must not be negative")
 	}
 
-	if c.CAS.EvictionInterval < 0 {
-		return errNegativeCASEvictionInterval
+	if err := c.CAS.validate(); err != nil {
+		return err
 	}
 
 	if !safeCirrusImageTag(c.Tart.BaseImage) {

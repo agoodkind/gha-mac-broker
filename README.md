@@ -80,7 +80,7 @@ the new slot count once it is idle. Running jobs are not cancelled. A
 | `app.app_id` | GitHub App ID |
 | `app.private_key_path` | PEM private key on disk |
 | `app.webhook_secret_path` | file holding the webhook HMAC secret |
-| `app.capacity_token_path` | file holding the bearer token required on `GET /status` and `gha-mac-broker status` |
+| `app.capacity_token_path` | Bearer token file for `GET /status`, `GET /cas/metrics`, and the status command |
 | `runner_count` | number of persistent warm VMs the pool keeps booted (default 3, restart required for changes) |
 | `jobs_per_vm` | runner slots per warm VM, resized as VMs go idle after a reload |
 | `max_idle` | recycle an idle VM after this long (hygiene; the cache is a host mount, so this is free) |
@@ -105,6 +105,56 @@ logs each sample, and serves the latest on `GET /status` as a `host_stats` objec
 The `[metrics]` section sets `enabled` (default on), `interval` (default `60s`), and
 `disk_path` (default `/`). The `enabled` flag and the `interval` reload without a
 restart. See [host metrics](docs/metrics.md).
+
+### Compilation cache metrics
+
+When the compilation cache runs, the main broker listener behind Cloudflare
+Tunnel serves `GET /cas/metrics`. The separate LAN listener accepts compiler
+requests and reports only. The JSON response counts operations from both listeners across
+all clients since the store opened at `since`. A restart resets the counters.
+
+The `actions` counters show whether the broker found a previous compilation
+result. The `blobs` and `objects` counters show whether it returned the requested
+outputs. A compiler can find an action and still need to rebuild a missing output.
+
+Each group reports `hits`, `misses` and `hit_rate`. For example, three hits and
+one miss give a rate of `0.75`. The rate stays `null` until the first hit or miss.
+The broker excludes store errors from the rate and counts them separately in
+`read_errors` and `write_errors`.
+
+Successful uploads count as `writes` even when the data already exists.
+`read_bytes` and `written_bytes` count payload bytes, including repeated uploads.
+For actions the broker counts the encoded value. For blobs and objects it counts
+the binary content without references or transport headers. The duplicate
+counters measure uploads that matched existing files.
+
+The `clients` list shows the last 1,024 active combinations of client, machine,
+runner and repository. Each record includes the last request time, remote cache
+operations, and the latest cumulative compiler and fallback counts. The compiler
+hit rate excludes jobs that the build system skipped. The proxy distinguishes
+local reuse, remote reuse and fallback reuse by matching compiler hits to action
+lookups on the repository socket. It reports ambiguous results as unknown.
+The broker cannot count a build that never submits a report.
+
+The `storage` object reports file counts, logical bytes, remaining allowances and
+free space on the cache volume. Cleanup totals include the last pass, last
+eviction, failed passes, evicted entries, reclaimed bytes and stale temporary
+files. The broker scans the store at startup and updates the totals when it
+publishes or removes files.
+
+The optional `cas.repository_bytes` table sets byte limits by lowercase GitHub
+repository. The first repository to store a file pays its size once. Other
+repositories can reuse it. The broker rejects new data that exceeds a cap and
+continues serving reads. Eviction releases the charge. File attributes preserve
+ownership across restarts. Files without an owner count toward the shared
+limit only.
+
+The optional `cas.client_tokens` table maps client labels to token files. When
+configured, only these credentials authorize cache requests and reports.
+The operator credential still controls metrics. The broker authenticates the
+client. It trusts the proxy to identify the repository, machine and runner.
+A client credential can report multiple repositories. All clients share
+read access to cached outputs. The broker reads these tables at startup.
 
 ## Subcommands
 

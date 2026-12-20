@@ -75,6 +75,12 @@ var (
 //	kv/e3/e3b0c442...
 //	tmp/cas-12345
 type Store struct {
+	clients    *clients
+	ledger     *ledger
+	started    time.Time
+	actions    *counters
+	blobs      *counters
+	objects    *counters
 	rootDir    string
 	blobsDir   string
 	objectsDir string
@@ -110,6 +116,12 @@ func NewStore(rootDir string) (*Store, error) {
 	}
 
 	store := &Store{
+		clients:    new(clients),
+		ledger:     newLedger(),
+		started:    time.Time{},
+		actions:    new(counters),
+		blobs:      new(counters),
+		objects:    new(counters),
 		rootDir:    rootDir,
 		blobsDir:   filepath.Join(rootDir, blobsSubdir),
 		objectsDir: filepath.Join(rootDir, objectsSubdir),
@@ -131,6 +143,8 @@ func NewStore(rootDir string) (*Store, error) {
 			return nil, fmt.Errorf("cas store: mkdir %q: %w", dir, err)
 		}
 	}
+
+	store.started = store.now().UTC()
 
 	return store, nil
 }
@@ -206,23 +220,7 @@ func HashKey(key []byte) []byte {
 //		return err
 //	}
 func (s *Store) SaveBlob(data []byte) ([]byte, error) {
-	casID := HashBlob(data)
-	dstPath, err := s.shardedPath(s.blobsDir, casID)
-	if err != nil {
-		return nil, err
-	}
-
-	if s.existsAndTouch(dstPath) {
-		return casID, nil
-	}
-
-	if err := s.writeFileAtomic(dstPath, data); err != nil {
-		slog.Warn("cas save blob failed", "err", err, "path", dstPath)
-
-		return nil, fmt.Errorf("save blob: %w", err)
-	}
-
-	return casID, nil
+	return s.saveBlob(new(upload), data)
 }
 
 // LoadBlob returns the raw blob bytes for casID.
@@ -277,39 +275,7 @@ func (s *Store) LoadBlob(casID []byte) ([]byte, bool, error) {
 //		return err
 //	}
 func (s *Store) PutObject(blob []byte, refs [][]byte) ([]byte, error) {
-	casID := HashObject(blob, refs)
-	dstPath, err := s.shardedPath(s.objectsDir, casID)
-	if err != nil {
-		return nil, err
-	}
-
-	if s.existsAndTouch(dstPath) {
-		return casID, nil
-	}
-
-	protoRefs := make([]*casproto.CASDataID, 0, len(refs))
-	for _, ref := range refs {
-		protoRefs = append(protoRefs, &casproto.CASDataID{Id: append([]byte(nil), ref...)})
-	}
-
-	record := &casproto.CASObject{
-		Blob:       &casproto.CASBytes{Contents: &casproto.CASBytes_Data{Data: blob}},
-		References: protoRefs,
-	}
-	encoded, err := proto.Marshal(record)
-	if err != nil {
-		slog.Warn("cas marshal object failed", "err", err)
-
-		return nil, fmt.Errorf("marshal cas object: %w", err)
-	}
-
-	if err := s.writeFileAtomic(dstPath, encoded); err != nil {
-		slog.Warn("cas put object failed", "err", err, "path", dstPath)
-
-		return nil, fmt.Errorf("put object: %w", err)
-	}
-
-	return casID, nil
+	return s.putObject(new(upload), blob, refs)
 }
 
 // GetObject loads a CAS object by casID.
@@ -367,33 +333,7 @@ func (s *Store) GetObject(casID []byte) (*casproto.CASObject, bool, error) {
 //		return err
 //	}
 func (s *Store) PutValue(key []byte, value *kvproto.Value) error {
-	if len(key) == 0 {
-		return errEmptyKVKey
-	}
-
-	dstPath, err := s.shardedPath(s.kvDir, HashKey(key))
-	if err != nil {
-		return err
-	}
-
-	if s.existsAndTouch(dstPath) {
-		return nil
-	}
-
-	encoded, err := proto.Marshal(value)
-	if err != nil {
-		slog.Warn("cas marshal kv value failed", "err", err)
-
-		return fmt.Errorf("marshal kv value: %w", err)
-	}
-
-	if err := s.writeFileAtomic(dstPath, encoded); err != nil {
-		slog.Warn("cas put kv value failed", "err", err, "path", dstPath)
-
-		return fmt.Errorf("put value: %w", err)
-	}
-
-	return nil
+	return s.putValue(new(upload), key, value)
 }
 
 // GetValue loads an action-cache entry by key.
@@ -431,7 +371,7 @@ func (s *Store) GetValue(key []byte) (*kvproto.Value, bool, error) {
 	var val kvproto.Value
 	if err := proto.Unmarshal(raw, &val); err != nil {
 		slog.Warn("cas corrupt kv entry removed", "err", err, "path", kvPath)
-		_ = os.Remove(kvPath)
+		s.dropCorrupt(kvPath)
 
 		return nil, false, nil
 	}
@@ -511,8 +451,94 @@ func (s *Store) StartEvictionLoop(
 //	}
 //	fmt.Println(res.BytesAfter)
 func (s *Store) Prune(ctx context.Context, maxBytes int64) (PruneResult, error) {
+	result, err := s.prune(ctx, maxBytes)
+	s.recordPrune(result, err)
+
+	return result, err
+}
+
+func (s *Store) saveBlob(item *upload, data []byte) ([]byte, error) {
+	casID := HashBlob(data)
+	dstPath, err := s.shardedPath(s.blobsDir, casID)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.publish(item, dstPath, data); err != nil {
+		slog.Warn("cas save blob failed", "err", err, "path", dstPath)
+
+		return nil, fmt.Errorf("save blob: %w", err)
+	}
+
+	return casID, nil
+}
+
+func (s *Store) putObject(item *upload, blob []byte, refs [][]byte) ([]byte, error) {
+	casID := HashObject(blob, refs)
+	dstPath, err := s.shardedPath(s.objectsDir, casID)
+	if err != nil {
+		return nil, err
+	}
+
+	protoRefs := make([]*casproto.CASDataID, 0, len(refs))
+	for _, ref := range refs {
+		protoRefs = append(protoRefs, &casproto.CASDataID{Id: append([]byte(nil), ref...)})
+	}
+
+	record := &casproto.CASObject{
+		Blob:       &casproto.CASBytes{Contents: &casproto.CASBytes_Data{Data: blob}},
+		References: protoRefs,
+	}
+	encoded, err := proto.Marshal(record)
+	if err != nil {
+		slog.Warn("cas marshal object failed", "err", err)
+
+		return nil, fmt.Errorf("marshal cas object: %w", err)
+	}
+
+	if err := s.publish(item, dstPath, encoded); err != nil {
+		slog.Warn("cas put object failed", "err", err, "path", dstPath)
+
+		return nil, fmt.Errorf("put object: %w", err)
+	}
+
+	return casID, nil
+}
+
+func (s *Store) putValue(item *upload, key []byte, value *kvproto.Value) error {
+	if len(key) == 0 {
+		return errEmptyKVKey
+	}
+
+	dstPath, err := s.shardedPath(s.kvDir, HashKey(key))
+	if err != nil {
+		return err
+	}
+
+	encoded, err := proto.Marshal(value)
+	if err != nil {
+		slog.Warn("cas marshal kv value failed", "err", err)
+
+		return fmt.Errorf("marshal kv value: %w", err)
+	}
+
+	if err := s.publish(item, dstPath, encoded); err != nil {
+		slog.Warn("cas put kv value failed", "err", err, "path", dstPath)
+
+		return fmt.Errorf("put value: %w", err)
+	}
+
+	return nil
+}
+
+func (s *Store) prune(ctx context.Context, maxBytes int64) (PruneResult, error) {
 	var result PruneResult
-	result.RemovedTemp = s.cleanStaleTempFiles()
+	var err error
+	result.RemovedTemp, err = s.cleanStaleTempFiles()
+	if err != nil {
+		return result, err
+	}
+
 	if maxBytes <= 0 {
 		return result, nil
 	}
@@ -539,7 +565,7 @@ func (s *Store) Prune(ctx context.Context, maxBytes int64) (PruneResult, error) 
 		},
 	)
 
-	lowWater := maxBytes * evictLowWaterPercent / percentDenominator
+	lowWater := evictionTarget(maxBytes)
 	remaining := totalBytes
 
 	for _, entry := range entries {
@@ -554,8 +580,14 @@ func (s *Store) Prune(ctx context.Context, maxBytes int64) (PruneResult, error) 
 			break
 		}
 
-		if removeErr := os.Remove(entry.path); removeErr != nil &&
-			!errors.Is(removeErr, os.ErrNotExist) {
+		removed, removeErr := s.removeEntry(entry.path)
+		if removeErr != nil {
+			result.BytesAfter = remaining
+
+			return result, removeErr
+		}
+
+		if !removed {
 			continue
 		}
 
@@ -642,7 +674,7 @@ func (s *Store) getObjectDirect(casID []byte) (*casproto.CASObject, bool, error)
 	if err := proto.Unmarshal(raw, &obj); err != nil {
 		// Drop corrupt entries so the compiler recomputes cleanly on cache miss.
 		slog.Warn("cas corrupt object removed", "err", err, "path", objPath)
-		_ = os.Remove(objPath)
+		s.dropCorrupt(objPath)
 
 		return nil, false, nil
 	}
@@ -718,10 +750,12 @@ func (s *Store) scanEntries(ctx context.Context) ([]cacheEntry, int64, error) {
 	return entries, totalBytes, nil
 }
 
-func (s *Store) cleanStaleTempFiles() int {
+func (s *Store) cleanStaleTempFiles() (int, error) {
 	dirEntries, err := os.ReadDir(s.tmpDir)
 	if err != nil {
-		return 0
+		slog.Warn("cas staging cleanup failed", "err", err)
+
+		return 0, fmt.Errorf("read cache staging directory: %w", err)
 	}
 
 	cutoff := s.now().Add(-staleTmpAge)
@@ -737,12 +771,18 @@ func (s *Store) cleanStaleTempFiles() int {
 			continue
 		}
 
-		if os.Remove(filepath.Join(s.tmpDir, entry.Name())) == nil {
-			removed++
+		if err := os.Remove(filepath.Join(s.tmpDir, entry.Name())); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+
+			return removed, fmt.Errorf("clean cache staging directory: %w", err)
 		}
+
+		removed++
 	}
 
-	return removed
+	return removed, nil
 }
 
 func (s *Store) shardedPath(baseDir string, digest []byte) (string, error) {
@@ -819,7 +859,7 @@ func (s *Store) touchIfStale(path string, modTime time.Time) {
 	_ = os.Chtimes(path, now, now)
 }
 
-func (s *Store) writeFileAtomic(dstPath string, payload []byte) error {
+func (s *Store) writeFileAtomic(dstPath string, payload []byte, item *upload) error {
 	if err := os.MkdirAll(filepath.Dir(dstPath), dirMode); err != nil {
 		slog.Warn("cas mkdir shard failed", "err", err, "path", dstPath)
 
@@ -861,12 +901,34 @@ func (s *Store) writeFileAtomic(dstPath string, payload []byte) error {
 		return fmt.Errorf("close temp: %w", err)
 	}
 
+	if item.repo != "" {
+		if err := markOwner(tmpPath, item.repo); err != nil {
+			return err
+		}
+	}
+
+	// Serialize admission and publication only. Other writers can stage files concurrently.
+	s.ledger.mu.Lock()
+	defer s.ledger.mu.Unlock()
+	if s.existsAndTouch(dstPath) {
+		item.duplicate = true
+
+		return nil
+	}
+
+	size := int64(len(payload))
+	usage := s.ledger.usage.Repositories[item.repo]
+	if usage.Limit > 0 && size > usage.Limit-usage.Bytes {
+		return errQuota
+	}
+
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		slog.Warn("cas rename temp failed", "err", err, "dst", dstPath)
 
 		return fmt.Errorf("rename temp: %w", err)
 	}
 
+	s.ledger.adjust(dstPath, item.repo, 1, size)
 	cleanup = false
 
 	return nil

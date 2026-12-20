@@ -77,3 +77,12 @@ listen_addr = ":8081"
 dir = "/Users/you/Library/Caches/gha-mac-broker/cas"
 max_bytes = 53687091200
 eviction_interval = "10m"
+
+# Optional limits apply to new files that each repository stores first.
+# [cas.repository_bytes]
+# "owner/project" = 10737418240
+
+# Use distinct credentials for compiler traffic and operator metrics.
+# [cas.client_tokens]
+# macbook = "/Users/you/.config/gha-mac-broker/macbook-token"
+# github = "/Users/you/.config/gha-mac-broker/github-token"
