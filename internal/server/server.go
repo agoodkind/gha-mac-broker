@@ -807,6 +807,17 @@ func (s *Server) initCASFromConfig() {
 
 	s.casStore = store
 	WithCAS(cas.NewHTTPHandler(store))(s)
+	// Only the main listener behind cloudflared serves metrics. The LAN
+	// listener shares the counters but only serves compiler requests.
+	s.mux.Handle(
+		"GET /cas/metrics",
+		s.RequireBearer(
+			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, store.Metrics())
+			}),
+		),
+	)
 }
 
 func (s *Server) startCAS(
@@ -930,7 +941,7 @@ func webhookClientIP(r *http.Request) string {
 }
 
 type jsonResponse interface {
-	capacityResponse | statusResponse
+	capacityResponse | statusResponse | cas.Metrics
 }
 
 func writeJSON[T jsonResponse](w http.ResponseWriter, payload T) {

@@ -80,7 +80,7 @@ the new slot count once it is idle. Running jobs are not cancelled. A
 | `app.app_id` | GitHub App ID |
 | `app.private_key_path` | PEM private key on disk |
 | `app.webhook_secret_path` | file holding the webhook HMAC secret |
-| `app.capacity_token_path` | file holding the bearer token required on `GET /status` and `gha-mac-broker status` |
+| `app.capacity_token_path` | Bearer token file for `GET /status`, `GET /cas/metrics`, and the status command |
 | `runner_count` | number of persistent warm VMs the pool keeps booted (default 3, restart required for changes) |
 | `jobs_per_vm` | runner slots per warm VM, resized as VMs go idle after a reload |
 | `max_idle` | recycle an idle VM after this long (hygiene; the cache is a host mount, so this is free) |
@@ -105,6 +105,27 @@ logs each sample, and serves the latest on `GET /status` as a `host_stats` objec
 The `[metrics]` section sets `enabled` (default on), `interval` (default `60s`), and
 `disk_path` (default `/`). The `enabled` flag and the `interval` reload without a
 restart. See [host metrics](docs/metrics.md).
+
+### Compilation cache metrics
+
+When the compilation cache runs, the main broker listener behind Cloudflare
+Tunnel serves `GET /cas/metrics`. The separate LAN listener accepts compiler
+requests only. The JSON response counts operations from both listeners across
+all clients since the store opened at `since`. A restart resets the counters.
+
+The `actions` counters show whether the broker found a previous compilation
+result. The `blobs` and `objects` counters show whether it returned the requested
+outputs. A compiler can find an action and still need to rebuild a missing output.
+
+Each group reports `hits`, `misses` and `hit_rate`. For example, three hits and
+one miss give a rate of `0.75`. The rate stays `null` until the first hit or miss.
+The broker excludes store errors from the rate and counts them separately in
+`read_errors` and `write_errors`.
+
+Successful uploads count as `writes` even when the data already exists.
+`read_bytes` and `written_bytes` count payload bytes, including repeated uploads.
+For actions the broker counts the encoded value. For blobs and objects it counts
+the binary content without references or transport headers.
 
 ## Subcommands
 

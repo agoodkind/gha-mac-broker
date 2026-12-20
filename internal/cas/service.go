@@ -12,6 +12,7 @@ import (
 	"goodkind.io/gha-mac-broker/internal/casproto/casprotoconnect"
 	"goodkind.io/gha-mac-broker/internal/kvproto"
 	"goodkind.io/gha-mac-broker/internal/kvproto/kvprotoconnect"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -121,6 +122,7 @@ func (h *Handler) Put(
 	}
 
 	casID, storeErr := h.store.PutObject(blobBytes, refs)
+	h.store.objects.write(len(blobBytes), storeErr)
 	if storeErr != nil {
 		slog.WarnContext(ctx, "cas put failed", "err", storeErr)
 
@@ -161,6 +163,7 @@ func (h *Handler) Get(
 	}
 
 	obj, found, err := h.store.GetObject(req.GetCasId().GetId())
+	h.store.objects.read(found, len(obj.GetBlob().GetData()), err)
 	if err != nil {
 		slog.WarnContext(ctx, "cas get failed", "err", err)
 
@@ -215,6 +218,7 @@ func (h *Handler) Save(
 	}
 
 	casID, storeErr := h.store.SaveBlob(blobBytes)
+	h.store.blobs.write(len(blobBytes), storeErr)
 	if storeErr != nil {
 		slog.WarnContext(ctx, "cas save failed", "err", storeErr)
 
@@ -255,6 +259,7 @@ func (h *Handler) Load(
 	}
 
 	data, found, err := h.store.LoadBlob(req.GetCasId().GetId())
+	h.store.blobs.read(found, len(data), err)
 	if err != nil {
 		slog.WarnContext(ctx, "cas load failed", "err", err)
 
@@ -300,6 +305,7 @@ func (h *Handler) GetValue(
 	req *kvproto.GetValueRequest,
 ) (*kvproto.GetValueResponse, error) {
 	val, found, err := h.store.GetValue(req.GetKey())
+	h.store.actions.read(found, proto.Size(val), err)
 	if err != nil {
 		slog.WarnContext(ctx, "kv get failed", "err", err)
 
@@ -348,7 +354,9 @@ func (h *Handler) PutValue(
 		return nil, fmt.Errorf("kv put: %w", err)
 	}
 
-	if err := h.store.PutValue(req.GetKey(), req.GetValue()); err != nil {
+	err := h.store.PutValue(req.GetKey(), req.GetValue())
+	h.store.actions.write(proto.Size(req.GetValue()), err)
+	if err != nil {
 		slog.WarnContext(ctx, "kv put failed", "err", err)
 
 		return &kvproto.PutValueResponse{

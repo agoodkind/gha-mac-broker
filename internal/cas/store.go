@@ -75,6 +75,10 @@ var (
 //	kv/e3/e3b0c442...
 //	tmp/cas-12345
 type Store struct {
+	started    time.Time
+	actions    *counters
+	blobs      *counters
+	objects    *counters
 	rootDir    string
 	blobsDir   string
 	objectsDir string
@@ -110,6 +114,10 @@ func NewStore(rootDir string) (*Store, error) {
 	}
 
 	store := &Store{
+		started:    time.Time{},
+		actions:    new(counters),
+		blobs:      new(counters),
+		objects:    new(counters),
 		rootDir:    rootDir,
 		blobsDir:   filepath.Join(rootDir, blobsSubdir),
 		objectsDir: filepath.Join(rootDir, objectsSubdir),
@@ -131,6 +139,8 @@ func NewStore(rootDir string) (*Store, error) {
 			return nil, fmt.Errorf("cas store: mkdir %q: %w", dir, err)
 		}
 	}
+
+	store.started = store.now().UTC()
 
 	return store, nil
 }
