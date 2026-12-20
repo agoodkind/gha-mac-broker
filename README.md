@@ -110,7 +110,7 @@ restart. See [host metrics](docs/metrics.md).
 
 When the compilation cache runs, the main broker listener behind Cloudflare
 Tunnel serves `GET /cas/metrics`. The separate LAN listener accepts compiler
-requests only. The JSON response counts operations from both listeners across
+requests and reports only. The JSON response counts operations from both listeners across
 all clients since the store opened at `since`. A restart resets the counters.
 
 The `actions` counters show whether the broker found a previous compilation
@@ -125,7 +125,36 @@ The broker excludes store errors from the rate and counts them separately in
 Successful uploads count as `writes` even when the data already exists.
 `read_bytes` and `written_bytes` count payload bytes, including repeated uploads.
 For actions the broker counts the encoded value. For blobs and objects it counts
-the binary content without references or transport headers.
+the binary content without references or transport headers. The duplicate
+counters measure uploads that matched existing files.
+
+The `clients` list shows the last 1,024 active combinations of client, machine,
+runner and repository. Each record includes the last request time, remote cache
+operations, and the latest cumulative compiler and fallback counts. The compiler
+hit rate excludes jobs that the build system skipped. The proxy distinguishes
+local reuse, remote reuse and fallback reuse by matching compiler hits to action
+lookups on the repository socket. It reports ambiguous results as unknown.
+The broker cannot count a build that never submits a report.
+
+The `storage` object reports file counts, logical bytes, remaining allowances and
+free space on the cache volume. Cleanup totals include the last pass, last
+eviction, failed passes, evicted entries, reclaimed bytes and stale temporary
+files. The broker scans the store at startup and updates the totals when it
+publishes or removes files.
+
+The optional `cas.repository_bytes` table sets byte limits by lowercase GitHub
+repository. The first repository to store a file pays its size once. Other
+repositories can reuse it. The broker rejects new data that exceeds a cap and
+continues serving reads. Eviction releases the charge. File attributes preserve
+ownership across restarts. Files without an owner count toward the shared
+limit only.
+
+The optional `cas.client_tokens` table maps client labels to token files. When
+configured, only these credentials authorize cache requests and reports.
+The operator credential still controls metrics. The broker authenticates the
+client. It trusts the proxy to identify the repository, machine and runner.
+A client credential can report multiple repositories. All clients share
+read access to cached outputs. The broker reads these tables at startup.
 
 ## Subcommands
 

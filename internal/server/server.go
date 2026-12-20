@@ -139,6 +139,7 @@ type Server struct {
 	hostedTracker *hostedload.Tracker
 	stats         statsProvider
 	runs          runCanceller
+	casTokens     map[string][]byte
 	casStore      *cas.Store
 	casHandler    http.Handler
 	casInitErr    error
@@ -201,6 +202,7 @@ func New(
 		hostedTracker: hostedTracker,
 		stats:         stats,
 		runs:          nil,
+		casTokens:     nil,
 		casStore:      nil,
 		casHandler:    nil,
 		casInitErr:    nil,
@@ -219,7 +221,7 @@ func New(
 	s.mux.HandleFunc("/status", s.handleStatus)
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	if s.casHandler != nil {
-		authenticatedCAS := s.RequireBearer(s.casHandler)
+		authenticatedCAS := s.cacheAccess()
 
 		for _, prefix := range cas.ServicePrefixes() {
 			s.mux.Handle(prefix, authenticatedCAS)
@@ -805,6 +807,22 @@ func (s *Server) initCASFromConfig() {
 		return
 	}
 
+	if err := store.ConfigureStorage(
+		s.cfg.CAS.MaxBytes,
+		time.Duration(s.cfg.CAS.EvictionInterval),
+		s.cfg.CAS.RepositoryBytes,
+	); err != nil {
+		s.casInitErr = fmt.Errorf("configure cache storage: %w", err)
+		return
+	}
+
+	tokens, err := readCacheTokens(s.cfg.CAS.ClientTokens, s.capacityToken)
+	if err != nil {
+		s.casInitErr = err
+		return
+	}
+
+	s.casTokens = tokens
 	s.casStore = store
 	WithCAS(cas.NewHTTPHandler(store))(s)
 	// Only the main listener behind cloudflared serves metrics. The LAN
@@ -812,9 +830,9 @@ func (s *Server) initCASFromConfig() {
 	s.mux.Handle(
 		"GET /cas/metrics",
 		s.RequireBearer(
-			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				w.Header().Set("Cache-Control", "no-store")
-				writeJSON(w, store.Metrics())
+				writeJSON(w, store.Metrics(req.Context()))
 			}),
 		),
 	)
@@ -857,14 +875,7 @@ func (s *Server) startCAS(
 			}
 		}()
 		slog.InfoContext(ctx, "cas lan server listening", "addr", listener.Addr().String())
-		errCh <- Serve(
-			ctx,
-			listener,
-			s.RequireBearer(s.casHandler),
-			nil,
-			casHTTPTimeout,
-			shutdownTimeout,
-		)
+		errCh <- Serve(ctx, listener, s.cacheAccess(), nil, casHTTPTimeout, shutdownTimeout)
 	}()
 
 	return errCh, nil

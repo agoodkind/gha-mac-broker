@@ -23,7 +23,8 @@ func TestCASMetrics(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.CAS.Dir = t.TempDir()
 	srv := New(nil, cfg, testCapacityToken, nil, nil, nil, nil)
-	lan := srv.RequireBearer(srv.casHandler)
+	lan := srv.cacheAccess()
+	cacheRequest(t, srv, kvprotoconnect.KeyValueDBGetValueProcedure, &kvproto.GetValueRequest{})
 	if got := readMetrics(t, srv); got.Actions.HitRate != nil || got.Since.IsZero() {
 		t.Fatalf("initial metrics: %+v", got)
 	}
@@ -95,7 +96,7 @@ func TestCASMetricsAccess(t *testing.T) {
 		{srv, http.MethodGet, "", http.StatusUnauthorized},
 		{srv, http.MethodGet, "Bearer invalid", http.StatusUnauthorized},
 		{srv, http.MethodPost, auth, http.StatusMethodNotAllowed},
-		{srv.RequireBearer(srv.casHandler), http.MethodGet, auth, http.StatusNotFound},
+		{srv.cacheAccess(), http.MethodGet, auth, http.StatusNotFound},
 		{
 			New(nil, nil, testCapacityToken, nil, nil, nil, nil),
 			http.MethodGet,

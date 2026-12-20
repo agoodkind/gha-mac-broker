@@ -8,6 +8,7 @@ require (
 	connectrpc.com/connect/v2 v2.2.0
 	github.com/google/go-containerregistry v0.22.1
 	github.com/pelletier/go-toml/v2 v2.4.3
+	github.com/pkg/xattr v0.4.10
 	github.com/shirou/gopsutil/v4 v4.26.11
 	golang.org/x/sys v0.51.0
 	goodkind.io/gklog v0.5.0
