@@ -66,6 +66,7 @@ type ProxyOptions struct {
 // Proxy bridges local gRPC-over-UDS calls from Apple's libToolchainCASPlugin
 // to a remote gha-mac-broker CAS HTTP endpoint.
 type Proxy struct {
+	files     *artifactReader
 	identity  Identity
 	reports   *reporter
 	scopes    *scopePool
@@ -86,13 +87,7 @@ var (
 //
 // Example:
 //
-//	proxy, err := cas.NewProxy(cas.ProxyOptions{
-//		UpstreamURL: "https://<broker-host>",
-//		BearerToken: token,
-//	})
-//	if err != nil {
-//		return err
-//	}
+//	cas.ProxyOptions{UpstreamURL: "https://cache.example.org"}
 func NewProxy(opts ProxyOptions) (*Proxy, error) {
 	return newClientProxy(opts, proxyID())
 }
@@ -145,6 +140,7 @@ func newClientProxy(opts ProxyOptions, identity Identity) (*Proxy, error) {
 	}
 
 	return &Proxy{
+		files:     newArtifactReader(),
 		identity:  identity,
 		scopes:    new(scopePool),
 		reports:   newReporter(opts, httpClient, identity),
@@ -154,21 +150,15 @@ func newClientProxy(opts ProxyOptions, identity Identity) (*Proxy, error) {
 	}, nil
 }
 
-// ServeProxy binds opts.SocketPath, signals opts.ReadyFile when set, and serves
-// gRPC-over-h2c requests until ctx is canceled.
-//
-// Any stale socket file at opts.SocketPath is removed before listening and
-// cleaned up on shutdown.
+// ServeProxy accepts compiler requests on a Unix socket until ctx ends.
+// Each repository uses its own socket and shares the file read limit.
 //
 // Example:
 //
-//	err := cas.ServeProxy(ctx, cas.ProxyOptions{
+//	cas.ProxyOptions{
 //		SocketPath:  "/tmp/swift-mk-cas.sock",
-//		UpstreamURL: "http://<gateway-ip>:8081",
+//		UpstreamURL: "http://localhost:8081",
 //		ReadyFile:   "/tmp/swift-mk-cas.ready",
-//	})
-//	if err != nil {
-//		return err
 //	}
 func ServeProxy(ctx context.Context, opts ProxyOptions) error {
 	if strings.TrimSpace(opts.SocketPath) == "" {
@@ -193,6 +183,7 @@ func ServeProxy(ctx context.Context, opts ProxyOptions) error {
 	defer proxy.scopes.close()
 	httpSrv := newProxyHTTPServer(ctx, proxy)
 	proxy.scopes.opts = opts
+	proxy.scopes.files = proxy.files
 
 	if opts.ReadyFile != "" {
 		if err := writeReadyFile(ctx, opts.ReadyFile, opts.SocketPath); err != nil {
@@ -248,17 +239,17 @@ func ServeProxy(ctx context.Context, opts ProxyOptions) error {
 	}
 }
 
-// Put resolves any runner-local file_path into inline bytes and forwards the
-// object to the remote broker.
-//
-// Upstream errors fall back to the local store when configured, or return an
-// inline ResponseError.
+// Put reads the compiler's file before sending its contents to the broker.
+// A local read timeout ends the request before the upload starts.
 //
 // Example:
 //
-//	resp, err := proxy.Put(ctx, &casproto.CASPutRequest{Data: obj})
-//	if err == nil {
-//		fmt.Println(len(resp.GetCasId().GetId()))
+//	casproto.CASPutRequest{
+//		Data: &casproto.CASObject{
+//			Blob: &casproto.CASBytes{
+//				Contents: &casproto.CASBytes_FilePath{FilePath: "module.o"},
+//			},
+//		},
 //	}
 func (p *Proxy) Put(
 	ctx context.Context,
@@ -271,7 +262,7 @@ func (p *Proxy) Put(
 		return nil, fmt.Errorf("cas proxy put: %w", err)
 	}
 
-	blobBytes, err := readLocalCASBytes(ctx, req.GetData().GetBlob())
+	blobBytes, err := p.readLocalCASBytes(ctx, req.GetData().GetBlob())
 	if err != nil {
 		return nil, err
 	}
@@ -323,10 +314,7 @@ func (p *Proxy) Put(
 //
 // Example:
 //
-//	resp, err := proxy.Get(ctx, &casproto.CASGetRequest{CasId: identity})
-//	if err == nil && resp.GetOutcome() == casproto.CASGetResponse_SUCCESS {
-//		fmt.Println(len(resp.GetData().GetBlob().GetData()))
-//	}
+//	casproto.CASGetRequest{CasId: &casproto.CASDataID{Id: digest}}
 func (p *Proxy) Get(
 	ctx context.Context,
 	req *casproto.CASGetRequest,
@@ -369,17 +357,17 @@ func (p *Proxy) Get(
 	}, nil
 }
 
-// Save resolves any runner-local file_path into inline bytes and forwards the
-// blob to the remote broker.
-//
-// Upstream errors fall back to the local store when configured, or return an
-// inline ResponseError.
+// Save reads the compiler's file before sending its contents to the broker.
+// A local read timeout ends the request before the upload starts.
 //
 // Example:
 //
-//	resp, err := proxy.Save(ctx, &casproto.CASSaveRequest{Data: blob})
-//	if err == nil {
-//		fmt.Println(len(resp.GetCasId().GetId()))
+//	casproto.CASSaveRequest{
+//		Data: &casproto.CASBlob{
+//			Blob: &casproto.CASBytes{
+//				Contents: &casproto.CASBytes_FilePath{FilePath: "module.o"},
+//			},
+//		},
 //	}
 func (p *Proxy) Save(
 	ctx context.Context,
@@ -392,7 +380,7 @@ func (p *Proxy) Save(
 		return nil, fmt.Errorf("cas proxy save: %w", err)
 	}
 
-	blobBytes, err := readLocalCASBytes(ctx, req.GetData().GetBlob())
+	blobBytes, err := p.readLocalCASBytes(ctx, req.GetData().GetBlob())
 	if err != nil {
 		return nil, err
 	}
@@ -437,10 +425,7 @@ func (p *Proxy) Save(
 //
 // Example:
 //
-//	resp, err := proxy.Load(ctx, &casproto.CASLoadRequest{CasId: identity})
-//	if err == nil && resp.GetOutcome() == casproto.CASLoadResponse_SUCCESS {
-//		fmt.Println(len(resp.GetData().GetBlob().GetData()))
-//	}
+//	casproto.CASLoadRequest{CasId: &casproto.CASDataID{Id: digest}}
 func (p *Proxy) Load(
 	ctx context.Context,
 	req *casproto.CASLoadRequest,
@@ -496,10 +481,7 @@ func (p *Proxy) Load(
 //
 // Example:
 //
-//	resp, err := proxy.GetValue(ctx, &kvproto.GetValueRequest{Key: key})
-//	if err == nil && resp.GetOutcome() == kvproto.GetValueResponse_SUCCESS {
-//		fmt.Println(len(resp.GetValue().GetEntries()))
-//	}
+//	kvproto.GetValueRequest{Key: []byte{0x01, 0x02}}
 func (p *Proxy) GetValue(
 	ctx context.Context,
 	req *kvproto.GetValueRequest,
@@ -544,9 +526,9 @@ func (p *Proxy) GetValue(
 //
 // Example:
 //
-//	_, err := proxy.PutValue(ctx, &kvproto.PutValueRequest{Key: k, Value: v})
-//	if err != nil {
-//		return err
+//	kvproto.PutValueRequest{
+//		Key: []byte{0x01, 0x02},
+//		Value: &kvproto.Value{Entries: map[string][]byte{"object": digest}},
 //	}
 func (p *Proxy) PutValue(
 	ctx context.Context,
@@ -662,14 +644,17 @@ func writeReadyFile(ctx context.Context, readyPath, socketPath string) error {
 	return nil
 }
 
-func readLocalCASBytes(ctx context.Context, blob *casproto.CASBytes) ([]byte, error) {
+func (p *Proxy) readLocalCASBytes(ctx context.Context, blob *casproto.CASBytes) ([]byte, error) {
 	switch contents := blob.GetContents().(type) {
 	case *casproto.CASBytes_Data:
 		return contents.Data, nil
 	case *casproto.CASBytes_FilePath:
-		// #nosec G304 -- cas-proxy reads local compiler artifacts requested by libToolchainCASPlugin.
-		data, err := os.ReadFile(contents.FilePath)
+		data, err := p.files.read(ctx, contents.FilePath)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+
 			rpcErr := connect.NewError(
 				connect.CodeInternal,
 				fmt.Sprintf("read local cas file %q: %v", contents.FilePath, err),

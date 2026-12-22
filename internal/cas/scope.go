@@ -20,6 +20,7 @@ var errScopeLimit = errors.New("compilation cache proxy repository limit reached
 // Each local repository uses a separate socket. Concurrent builds can share
 // the proxy without changing another build's repository.
 type scopePool struct {
+	files  *artifactReader
 	mu     sync.Mutex
 	opts   ProxyOptions
 	active map[string]*http.Server
@@ -84,6 +85,7 @@ func (pool *scopePool) open(ctx context.Context, identity Identity) (string, err
 		return "", err
 	}
 
+	child.files = pool.files
 	srv := newProxyHTTPServer(ctx, child)
 	pool.active[socket] = srv
 	go func() {
