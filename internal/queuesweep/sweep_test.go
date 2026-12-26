@@ -15,6 +15,17 @@ type fakeGitHub struct {
 	mu        sync.Mutex
 	jobs      []ghapp.QueuedPoolJob
 	cancelled []int64
+	// closedScans receives one value for each closed pull request scan.
+	closedScans chan struct{}
+}
+
+func (f *fakeGitHub) CancelClosedPullRequestRuns(ctx context.Context) (int, error) {
+	select {
+	case f.closedScans <- struct{}{}:
+	case <-ctx.Done():
+	}
+
+	return 0, nil
 }
 
 func (f *fakeGitHub) ListQueuedPoolJobs(
@@ -251,4 +262,29 @@ func TestStartSweepsUntilCanceled(t *testing.T) {
 	}
 
 	t.Fatal("queuesweep.Start did not recover missed job before deadline")
+}
+
+func TestStartScansClosedPullRequestsOnFullSweep(t *testing.T) {
+	t.Parallel()
+
+	gh := &fakeGitHub{closedScans: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := queuesweep.Start(
+		ctx,
+		gh,
+		&fakePool{},
+		nil,
+		queuesweep.Options{Interval: time.Hour, FullSweepInterval: time.Millisecond},
+	)
+
+	select {
+	case <-gh.closedScans:
+	case <-time.After(5 * time.Second):
+		t.Fatal("full sweep did not scan closed pull requests")
+	}
+
+	cancel()
+	<-done
 }
