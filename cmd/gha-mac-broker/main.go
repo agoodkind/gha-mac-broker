@@ -737,69 +737,6 @@ func runBind(ctx context.Context, args []string) error {
 	return nil
 }
 
-type staleRunnerCleaner interface {
-	ListInstalledRepos(ctx context.Context) ([]string, error)
-	ListRunners(ctx context.Context, repo string) ([]ghapp.Runner, error)
-	DeleteRunner(ctx context.Context, repo string, runnerID int64) error
-}
-
-func deleteStaleRunners(ctx context.Context, cfg *config.Config, cleaner staleRunnerCleaner) {
-	totalDeleted := 0
-	runnerNamePrefix := cfg.Tart.VMNamePrefix
-	repos, err := cleaner.ListInstalledRepos(ctx)
-	if err != nil {
-		slog.WarnContext(ctx, "installed repository list failed; continuing startup", "err", err)
-		return
-	}
-
-	for _, repo := range repos {
-		runners, err := cleaner.ListRunners(ctx, repo)
-		if err != nil {
-			slog.WarnContext(
-				ctx,
-				"stale runner list failed; continuing startup",
-				"err",
-				err,
-				"repo",
-				repo,
-			)
-			continue
-		}
-
-		for _, runner := range runners {
-			if !strings.EqualFold(runner.Status, "offline") {
-				continue
-			}
-
-			if !strings.HasPrefix(runner.Name, runnerNamePrefix) {
-				continue
-			}
-
-			if err := cleaner.DeleteRunner(ctx, repo, runner.ID); err != nil {
-				slog.WarnContext(
-					ctx,
-					"stale runner delete failed; continuing startup",
-					"err",
-					err,
-					"repo",
-					repo,
-					"runner",
-					runner.Name,
-					"runner_id",
-					runner.ID,
-				)
-				continue
-			}
-
-			totalDeleted++
-		}
-	}
-
-	if totalDeleted > 0 {
-		slog.InfoContext(ctx, "stale offline runners deleted", "count", totalDeleted)
-	}
-}
-
 type runnerPoolBinder interface {
 	runnerpool.Warmer
 	runnerpool.Runner
@@ -877,15 +814,11 @@ func startServeLoops(
 	ctx context.Context,
 	stop func(),
 	cfg *config.Config,
-	cleaner staleRunnerCleaner,
+	cleaner runnerpool.StaleRunnerCleaner,
 	p *runnerpool.Pool,
 ) {
-	startUpdateSchedulerInBackground(ctx, stop, slog.Default())
-	deleteStaleRunners(ctx, cfg, cleaner)
-	p.Start(ctx)
-	// The single serve daemon runs under launchd KeepAlive, so there is no host
-	// supervisor reading a reconcile heartbeat; StartReconcile takes no onCycle.
-	p.StartReconcile(ctx, 0, nil)
+	updateopts.StartScheduler(ctx, stop, runSelfUpdateScheduler)
+	p.StartInBackground(ctx, stop, cleaner, cfg.Tart.VMNamePrefix)
 }
 
 // hostedLoadReconcileInterval is how often the in-progress hosted-macOS job
@@ -946,48 +879,4 @@ func reconcileHostedLoadOnce(
 
 	tracker.Reconcile(jobs)
 	slog.DebugContext(ctx, "hosted load reconciled", "in_progress_hosted_macos", len(jobs))
-}
-
-func startUpdateSchedulerInBackground(ctx context.Context, stop func(), log *slog.Logger) {
-	go func() {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				log.ErrorContext(
-					ctx,
-					"update scheduler goroutine panic recovered",
-					"err",
-					recovered,
-				)
-			}
-		}()
-		startUpdateScheduler(ctx, stop, log)
-	}()
-}
-
-func startUpdateScheduler(ctx context.Context, stop func(), log *slog.Logger) {
-	if stop == nil {
-		return
-	}
-
-	runSelfUpdateScheduler(
-		ctx,
-		selfupdate.SchedulerHooks{
-			Enabled: func() bool {
-				return true
-			},
-			Mode: func() string {
-				return selfupdate.ModeApply
-			},
-			Options: func() selfupdate.Options {
-				return updateopts.Options(updateopts.Overrides{
-					Client:      nil,
-					InstallPath: "",
-					DryRun:      false,
-					Log:         log,
-				})
-			},
-			StopForRelaunch: stop,
-			Log:             log,
-		},
-	)
 }

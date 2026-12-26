@@ -11,7 +11,8 @@ import (
 func (p *Pool) adoptWorkers(ctx context.Context) []broker.AdoptedVM {
 	// Binder.Adopt applies this limit after liveness filtering, so a failed
 	// probe cannot consume a pool slot before later live VMs are considered.
-	adopted, err := p.warmer.Adopt(ctx, p.options.Image, p.options.JobsPerVM, p.options.RunnerCount)
+	options := p.optionsSnapshot()
+	adopted, err := p.warmer.Adopt(ctx, options.Image, options.JobsPerVM, options.RunnerCount)
 	if err != nil {
 		slog.WarnContext(ctx, "runnerpool adopt running vms failed", "err", err)
 		return nil

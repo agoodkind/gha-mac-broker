@@ -288,3 +288,30 @@ func TestStartScansClosedPullRequestsOnFullSweep(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestSweepOnceKeepsWaitingJobWhilePoolStarts(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 26, 11, 0, 0, 0, time.UTC)
+	gh := &fakeGitHub{
+		jobs: []ghapp.QueuedPoolJob{
+			{Repo: "agoodkind/lmd", RunID: 9, JobID: 90, CreatedAt: now.Add(-10 * time.Minute)},
+		},
+	}
+	pool := runnerpool.New(runnerpool.Options{RunnerCount: 1, JobsPerVM: 1}, nil, nil, nil, nil)
+
+	res, err := queuesweep.SweepOnce(
+		t.Context(),
+		gh,
+		pool,
+		queuesweep.ConfigSnapshot{Labels: []string{"agk-local-macos-26"}},
+		queuesweep.Options{Now: func() time.Time { return now }},
+	)
+	if err != nil {
+		t.Fatalf("SweepOnce() error = %v", err)
+	}
+
+	if res.Cancelled != 0 || len(gh.cancelled) != 0 {
+		t.Fatalf("result = %+v, cancelled runs = %v, want no cancellation", res, gh.cancelled)
+	}
+}

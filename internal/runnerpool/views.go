@@ -32,7 +32,9 @@ type Snapshot struct {
 	Busy        int  `json:"busy"`
 	Queued      int  `json:"queued"`
 	Healthy     bool `json:"healthy"`
-	Ready       bool `json:"ready"`
+	// Starting is true until the pool adopts running VMs and starts its workers.
+	Starting bool `json:"starting"`
+	Ready    bool `json:"ready"`
 }
 
 // WorkerView stores the status of one worker and its slots.
