@@ -330,6 +330,10 @@ func Start(
 		fullTicker := time.NewTicker(opts.FullSweepInterval)
 		defer fullTicker.Stop()
 
+		// A restart can miss a webhook, and a new process does not know which
+		// repositories were active. Scan all of them once after the pool starts.
+		sweptAfterStartup := false
+
 		for {
 			select {
 			case <-ctx.Done():
@@ -340,7 +344,14 @@ func Start(
 					cfg = configFunc()
 				}
 
-				if len(cfg.Repos) == 0 {
+				if !sweptAfterStartup {
+					if snapshot, _ := pool.Status(ctx); snapshot.Starting {
+						continue
+					}
+
+					sweptAfterStartup = true
+					cfg.Repos = nil
+				} else if len(cfg.Repos) == 0 {
 					continue
 				}
 
