@@ -1,6 +1,7 @@
 // Package queuesweep periodically scans GitHub Actions for queued pool jobs
 // to recover missed webhook deliveries and cancel runs stranded on an
-// unavailable pool.
+// unavailable pool. It also cancels runs that a closed pull request left
+// active.
 package queuesweep
 
 import (
@@ -39,6 +40,7 @@ type GitHubClient interface {
 		poolLabels []string,
 	) ([]ghapp.QueuedPoolJob, error)
 	CancelRun(ctx context.Context, repo string, runID int64) error
+	CancelClosedPullRequestRuns(ctx context.Context) (int, error)
 }
 
 // Pool exposes the runner pool operations needed by the sweeper.
@@ -282,7 +284,8 @@ func cancelStrandedJob(
 // idle periods make no GitHub API calls while recently routed repositories
 // recover dropped webhooks within seconds. Every FullSweepInterval, Start runs
 // a full pass with an empty repository list so jobs queued without a prior
-// /capacity probe are also covered.
+// /capacity probe are also covered. After the full pass, Start cancels runs
+// that remain active for a closed pull request when its webhook never arrived.
 //
 // Example:
 //
@@ -344,6 +347,10 @@ func Start(
 
 				cfg.Repos = nil
 				_, _ = SweepOnce(ctx, client, pool, cfg, opts)
+
+				if _, err := client.CancelClosedPullRequestRuns(ctx); err != nil {
+					slog.WarnContext(ctx, "queuesweep closed pull request scan failed", "err", err)
+				}
 			}
 		}
 	}()

@@ -88,20 +88,20 @@ func (c *Client) listRepoQueuedPoolJobs(
 		return nil, fmt.Errorf("ghapp: repo token for queued pool sweep %s: %w", repo, err)
 	}
 
-	runIDs, err := c.listActivePoolCandidateRunIDs(ctx, owner, repoName, token)
+	runs, err := c.listActiveRuns(ctx, owner, repoName, token)
 	if err != nil {
 		return nil, err
 	}
 
 	var jobs []QueuedPoolJob
 
-	for _, runID := range runIDs {
+	for _, run := range runs {
 		runJobs, err := c.collectQueuedPoolJobsForRun(
 			ctx,
 			owner,
 			repoName,
 			token,
-			runID,
+			run.ID,
 			poolLabels,
 		)
 		if err != nil {
@@ -114,32 +114,32 @@ func (c *Client) listRepoQueuedPoolJobs(
 	return jobs, nil
 }
 
-func (c *Client) listActivePoolCandidateRunIDs(
+func (c *Client) listActiveRuns(
 	ctx context.Context,
 	owner string,
 	repoName string,
 	token string,
-) ([]int64, error) {
+) ([]workflowRun, error) {
 	seen := make(map[int64]struct{})
-	var runIDs []int64
+	var active []workflowRun
 
 	for _, status := range []string{"queued", "in_progress"} {
-		ids, err := c.listRunsByStatus(ctx, owner, repoName, token, status)
+		runs, err := c.listRunsByStatus(ctx, owner, repoName, token, status)
 		if err != nil {
 			return nil, err
 		}
 
-		for _, runID := range ids {
-			if _, exists := seen[runID]; exists {
+		for _, run := range runs {
+			if _, exists := seen[run.ID]; exists {
 				continue
 			}
 
-			seen[runID] = struct{}{}
-			runIDs = append(runIDs, runID)
+			seen[run.ID] = struct{}{}
+			active = append(active, run)
 		}
 	}
 
-	return runIDs, nil
+	return active, nil
 }
 
 func (c *Client) listRunsByStatus(
@@ -148,8 +148,8 @@ func (c *Client) listRunsByStatus(
 	repoName string,
 	token string,
 	status string,
-) ([]int64, error) {
-	var runIDs []int64
+) ([]workflowRun, error) {
+	var runs []workflowRun
 
 	for page := 1; ; page++ {
 		path := fmt.Sprintf(
@@ -210,12 +210,9 @@ func (c *Client) listRunsByStatus(
 			)
 		}
 
-		for _, run := range out.WorkflowRuns {
-			runIDs = append(runIDs, run.ID)
-		}
-
-		if len(out.WorkflowRuns) == 0 || len(runIDs) >= out.TotalCount {
-			return runIDs, nil
+		runs = append(runs, out.WorkflowRuns...)
+		if len(out.WorkflowRuns) == 0 || len(runs) >= out.TotalCount {
+			return runs, nil
 		}
 	}
 }

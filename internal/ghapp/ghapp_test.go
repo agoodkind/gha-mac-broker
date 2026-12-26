@@ -396,9 +396,7 @@ func TestListInProgressHostedMacOSJobsFiltersToHostedMacOS(t *testing.T) {
 
 			_ = json.NewEncoder(w).Encode(inProgressRunsResponse{
 				TotalCount: 1,
-				WorkflowRuns: []struct {
-					ID int64 `json:"id"`
-				}{
+				WorkflowRuns: []workflowRun{
 					{ID: 555},
 				},
 			})
