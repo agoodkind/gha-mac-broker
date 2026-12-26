@@ -122,6 +122,12 @@ func SweepOnce(
 	}
 
 	snap, _ := pool.Status(ctx)
+	if snap.Starting {
+		// A starting pool is not healthy yet. Cancelling here would stop jobs
+		// that can run after the pool adopts its VMs.
+		return result, nil
+	}
+
 	now := opts.Now()
 	cancelledRuns := make(map[int64]struct{})
 

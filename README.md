@@ -45,9 +45,9 @@ defaults to the path of the executable running the install command. When the
 installer launches a temporary copy, pass `-bin ~/.local/bin/gha-mac-broker` so
 launchd points at the durable installed binary rather than the temporary file.
 
-The service owns every warm VM as a `tart run` child process. Restarting it kills
-running VMs, so a zero-kill deploy restarts only when no `tart exec ... run.sh`
-job is active.
+The service starts every warm VM in its own session. VMs and their jobs keep
+running when the service restarts, and the new process reconnects to them. The
+new process queues webhook jobs until it reconnects.
 
 ## Build
 

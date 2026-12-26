@@ -3,10 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -15,39 +13,9 @@ import (
 	"testing"
 
 	"goodkind.io/gha-mac-broker/internal/config"
-	"goodkind.io/gha-mac-broker/internal/ghapp"
 	"goodkind.io/gha-mac-broker/internal/install"
 	"goodkind.io/go-makefile/selfupdate"
 )
-
-type staleRunnerClient struct {
-	repos        []string
-	listReposErr error
-	runners      []ghapp.Runner
-	listErr      error
-	deleted      []int64
-}
-
-func (c *staleRunnerClient) ListInstalledRepos(_ context.Context) ([]string, error) {
-	if c.listReposErr != nil {
-		return nil, c.listReposErr
-	}
-
-	return append([]string(nil), c.repos...), nil
-}
-
-func (c *staleRunnerClient) ListRunners(_ context.Context, _ string) ([]ghapp.Runner, error) {
-	if c.listErr != nil {
-		return nil, c.listErr
-	}
-
-	return append([]ghapp.Runner(nil), c.runners...), nil
-}
-
-func (c *staleRunnerClient) DeleteRunner(_ context.Context, _ string, runnerID int64) error {
-	c.deleted = append(c.deleted, runnerID)
-	return nil
-}
 
 type roundTripFunc func(req *http.Request) (*http.Response, error)
 
@@ -299,84 +267,6 @@ func TestStatusEndpointUsesLocalhost(t *testing.T) {
 	}
 }
 
-func TestDeleteStaleRunnersDeletesOfflineRunners(t *testing.T) {
-	client := &staleRunnerClient{
-		repos: []string{"owner/repo"},
-		runners: []ghapp.Runner{
-			{ID: 11, Name: "gha-old", Status: "offline", Busy: false},
-			{ID: 12, Name: "gha-new", Status: "online", Busy: true},
-		},
-		listErr: nil,
-		deleted: nil,
-	}
-
-	deleteStaleRunners(context.Background(), testServeConfig(), client)
-
-	if len(client.deleted) != 1 {
-		t.Fatalf("deleted runners = %v, want [11]", client.deleted)
-	}
-
-	if client.deleted[0] != 11 {
-		t.Fatalf("deleted runner = %d, want 11", client.deleted[0])
-	}
-}
-
-func TestDeleteStaleRunnersOnlyDeletesOfflineRunnersWithConfiguredPrefix(t *testing.T) {
-	cfg := testServeConfig()
-	cfg.Tart.VMNamePrefix = "broker-managed"
-	client := &staleRunnerClient{
-		repos: []string{"owner/repo"},
-		runners: []ghapp.Runner{
-			{ID: 11, Name: "broker-managed-old", Status: "offline", Busy: false},
-			{ID: 12, Name: "external-runner", Status: "offline", Busy: false},
-			{ID: 13, Name: "broker-managed-new", Status: "online", Busy: true},
-		},
-		listErr: nil,
-		deleted: nil,
-	}
-
-	deleteStaleRunners(context.Background(), cfg, client)
-
-	if len(client.deleted) != 1 {
-		t.Fatalf("deleted runners = %v, want [11]", client.deleted)
-	}
-
-	if client.deleted[0] != 11 {
-		t.Fatalf("deleted runner = %d, want 11", client.deleted[0])
-	}
-}
-
-func TestDeleteStaleRunnersListErrorDoesNotBlockStartup(t *testing.T) {
-	client := &staleRunnerClient{
-		repos:   []string{"owner/repo"},
-		runners: nil,
-		listErr: errors.New("github unavailable"),
-		deleted: nil,
-	}
-
-	deleteStaleRunners(context.Background(), testServeConfig(), client)
-
-	if len(client.deleted) != 0 {
-		t.Fatalf("deleted runners after list error = %v, want none", client.deleted)
-	}
-}
-
-func TestDeleteStaleRunnersRepoListErrorDoesNotBlockStartup(t *testing.T) {
-	client := &staleRunnerClient{
-		repos:        nil,
-		listReposErr: errors.New("github unavailable"),
-		runners:      nil,
-		listErr:      nil,
-		deleted:      nil,
-	}
-
-	deleteStaleRunners(context.Background(), testServeConfig(), client)
-
-	if len(client.deleted) != 0 {
-		t.Fatalf("deleted runners after repo list error = %v, want none", client.deleted)
-	}
-}
-
 func TestRunUpdateApplyRestartsServiceAfterAppliedUpdate(t *testing.T) {
 	var capturedOptions selfupdate.Options
 	restarted := false
@@ -479,68 +369,11 @@ func TestRunUpdateApplyDryRunDoesNotRestartService(t *testing.T) {
 	}
 }
 
-func TestStartUpdateSchedulerStopsServeContextForRelaunch(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stopCalled := false
-	var capturedHooks selfupdate.SchedulerHooks
-	withUpdateTestHooks(
-		t,
-		updateTestHooks{
-			runScheduler: func(_ context.Context, hooks selfupdate.SchedulerHooks) {
-				capturedHooks = hooks
-			},
-		},
-	)
-
-	startUpdateScheduler(
-		ctx,
-		func() {
-			stopCalled = true
-			cancel()
-		},
-		slog.Default(),
-	)
-
-	if capturedHooks.Enabled == nil || !capturedHooks.Enabled() {
-		t.Fatal("scheduler enabled hook is missing or false")
-	}
-
-	if capturedHooks.Mode == nil || capturedHooks.Mode() != selfupdate.ModeApply {
-		t.Fatalf("scheduler mode = %q, want apply", capturedHooks.Mode())
-	}
-
-	if capturedHooks.Options == nil {
-		t.Fatal("scheduler options hook is missing")
-	}
-
-	if capturedHooks.Options().Config.ValidateMatch != "gha-mac-broker " {
-		t.Fatalf(
-			"scheduler validate match = %q, want gha-mac-broker ",
-			capturedHooks.Options().Config.ValidateMatch,
-		)
-	}
-
-	if capturedHooks.StopForRelaunch == nil {
-		t.Fatal("scheduler stop hook is missing")
-	}
-
-	capturedHooks.StopForRelaunch()
-	if !stopCalled {
-		t.Fatal("scheduler stop hook did not call serve stop function")
-	}
-
-	if ctx.Err() == nil {
-		t.Fatal("serve context was not canceled")
-	}
-}
-
 type updateTestHooks struct {
-	check        func(context.Context, selfupdate.Options) (selfupdate.CheckResult, error)
-	apply        func(context.Context, selfupdate.Options) (selfupdate.ApplyResult, error)
-	loadState    func(string) (selfupdate.State, error)
-	restart      func(context.Context) (bool, error)
-	runScheduler func(context.Context, selfupdate.SchedulerHooks)
+	check     func(context.Context, selfupdate.Options) (selfupdate.CheckResult, error)
+	apply     func(context.Context, selfupdate.Options) (selfupdate.ApplyResult, error)
+	loadState func(string) (selfupdate.State, error)
+	restart   func(context.Context) (bool, error)
 }
 
 func withUpdateTestHooks(t *testing.T, hooks updateTestHooks) {
@@ -549,7 +382,6 @@ func withUpdateTestHooks(t *testing.T, hooks updateTestHooks) {
 	oldApply := applyUpdate
 	oldLoadState := loadUpdateState
 	oldRestart := restartManagedService
-	oldRunScheduler := runSelfUpdateScheduler
 	if hooks.check != nil {
 		checkUpdate = hooks.check
 	}
@@ -566,15 +398,10 @@ func withUpdateTestHooks(t *testing.T, hooks updateTestHooks) {
 		restartManagedService = hooks.restart
 	}
 
-	if hooks.runScheduler != nil {
-		runSelfUpdateScheduler = hooks.runScheduler
-	}
-
 	t.Cleanup(func() {
 		checkUpdate = oldCheck
 		applyUpdate = oldApply
 		loadUpdateState = oldLoadState
 		restartManagedService = oldRestart
-		runSelfUpdateScheduler = oldRunScheduler
 	})
 }

@@ -302,11 +302,21 @@ func (p *Pool) Start(ctx context.Context) {
 	p.startOnce.Do(func() {
 		adopted := p.adoptWorkers(ctx)
 		poolCtx, cancel := context.WithCancel(ctx)
+		options := p.optionsSnapshot()
+
+		// Shutdown can run before adoption ends. Holding the lock keeps the pool
+		// from adding workers after Shutdown starts to wait for them.
 		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.shuttingDown {
+			cancel()
+
+			return
+		}
+
 		p.started = true
 		p.cancel = cancel
 		p.installAdoptedWorkersLocked(adopted)
-		p.mu.Unlock()
 
 		p.wg.Go(func() {
 			defer recoverGoroutine(poolCtx, "runnerpool context watcher")
@@ -317,7 +327,6 @@ func (p *Pool) Start(ctx context.Context) {
 			p.mu.Unlock()
 		})
 
-		options := p.optionsSnapshot()
 		for i := range options.RunnerCount {
 			workerIndex := i
 			p.wg.Go(func() {
@@ -336,6 +345,12 @@ func (p *Pool) Start(ctx context.Context) {
 func (p *Pool) StartReconcile(ctx context.Context, interval time.Duration, onCycle func()) {
 	if interval <= 0 {
 		interval = defaultReconcileInterval
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.shuttingDown {
+		return
 	}
 
 	p.wg.Go(func() {
@@ -402,6 +417,7 @@ func (p *Pool) snapshotLocked() Snapshot {
 		Busy:        0,
 		Queued:      len(p.queue),
 		Healthy:     p.started && !p.shuttingDown,
+		Starting:    !p.started && !p.shuttingDown,
 		Ready:       false,
 	}
 	if !p.started || p.shuttingDown {
