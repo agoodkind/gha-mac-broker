@@ -315,3 +315,47 @@ func TestSweepOnceKeepsWaitingJobWhilePoolStarts(t *testing.T) {
 		t.Fatalf("result = %+v, cancelled runs = %v, want no cancellation", res, gh.cancelled)
 	}
 }
+
+func TestStartRecoversJobMissedDuringRestart(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 26, 18, 51, 30, 0, time.UTC)
+	gh := &fakeGitHub{
+		jobs: []ghapp.QueuedPoolJob{
+			{Repo: "agoodkind/lmd", RunID: 5, JobID: 50, CreatedAt: now.Add(-time.Minute)},
+		},
+	}
+	pool := &fakePool{
+		snap: runnerpool.Snapshot{RunnerCount: 1, Idle: 1, Healthy: true, Ready: true},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// A new process does not have recently routed repositories.
+	done := queuesweep.Start(
+		ctx,
+		gh,
+		pool,
+		func() queuesweep.ConfigSnapshot {
+			return queuesweep.ConfigSnapshot{Labels: []string{"agk-local-macos-26"}}
+		},
+		queuesweep.Options{
+			Interval:          time.Millisecond,
+			FullSweepInterval: time.Hour,
+			Now:               func() time.Time { return now },
+		},
+	)
+
+	deadline := time.After(5 * time.Second)
+
+	for !pool.HasJob(50) {
+		select {
+		case <-deadline:
+			t.Fatal("sweep did not recover the job after startup")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	cancel()
+	<-done
+}
