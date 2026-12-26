@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -74,7 +75,7 @@ func (c *Client) cancelRepoClosedPullRequestRuns(ctx context.Context, repo strin
 
 		closedAt, known := closedAtBySHA[run.HeadSHA]
 		if !known {
-			closedAt, err = c.pullRequestClosedAt(ctx, owner, repoName, token, run.HeadSHA)
+			closedAt, err = c.pullRequestClosedAt(ctx, owner, repoName, token, run)
 			if err != nil {
 				return cancelled, err
 			}
@@ -122,28 +123,33 @@ func (c *Client) cancelClosedPullRequestRun(
 	return true
 }
 
-// pullRequestClosedAt returns when the last pull request with head commit
-// headSHA closed. It returns the zero time when any of them is open or when
+// pullRequestClosedAt returns when the last pull request with the run's head
+// commit closed. It returns the zero time when any of them is open or when
 // GitHub does not list one.
+//
+// The lookup uses the branch because GitHub's lookup by commit omits pull
+// requests that closed without merging.
 func (c *Client) pullRequestClosedAt(
 	ctx context.Context,
 	owner string,
 	repoName string,
 	token string,
-	headSHA string,
+	run workflowRun,
 ) (time.Time, error) {
+	headSHA := run.HeadSHA
+	head := run.HeadRepository.Owner.Login + ":" + run.HeadBranch
 	path := fmt.Sprintf(
-		"/repos/%s/%s/commits/%s/pulls?per_page=%d",
+		"/repos/%s/%s/pulls?state=all&head=%s&per_page=%d",
 		owner,
 		repoName,
-		headSHA,
+		url.QueryEscape(head),
 		actionsListPageSize,
 	)
 	body, err := c.do(ctx, http.MethodGet, path, "token "+token, nil)
 	if err != nil {
 		slog.ErrorContext(
 			ctx,
-			"ghapp commit pull requests list failed",
+			"ghapp branch pull requests list failed",
 			"err",
 			err,
 			"repo",
@@ -161,11 +167,11 @@ func (c *Client) pullRequestClosedAt(
 		)
 	}
 
-	var pulls []commitPullRequest
+	var pulls []branchPullRequest
 	if err := json.Unmarshal(body, &pulls); err != nil {
 		slog.ErrorContext(
 			ctx,
-			"ghapp decode commit pull requests failed",
+			"ghapp decode branch pull requests failed",
 			"err",
 			err,
 			"repo",

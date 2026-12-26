@@ -20,18 +20,25 @@ func TestCancelClosedPullRequestRunsCancelsOnlyRunsStartedBeforeClose(t *testing
 		"GET /installation/repositories": `{"total_count":1,
 			"repositories":[{"full_name":"agoodkind/lmd"}]}`,
 		"GET /repos/agoodkind/lmd/actions/runs": `{"total_count":5,"workflow_runs":[
-			{"id":1,"event":"pull_request","head_sha":"merged","run_started_at":"2026-12-26T06:18:45Z"},
-			{"id":2,"event":"pull_request","head_sha":"merged","run_started_at":"2026-12-26T06:21:31Z"},
-			{"id":3,"event":"push","head_sha":"merged","run_started_at":"2026-12-26T06:18:45Z"},
-			{"id":4,"event":"pull_request","head_sha":"open","run_started_at":"2026-12-26T06:18:45Z"},
-			{"id":5,"event":"pull_request","head_sha":"unlisted","run_started_at":"2026-12-26T06:18:45Z"}
+			{"id":1,"event":"pull_request","head_sha":"closed","head_branch":"fix/closed",
+				"head_repository":{"owner":{"login":"fork"}},"run_started_at":"2026-12-26T06:18:45Z"},
+			{"id":2,"event":"pull_request","head_sha":"closed","head_branch":"fix/closed",
+				"head_repository":{"owner":{"login":"fork"}},"run_started_at":"2026-12-26T06:21:31Z"},
+			{"id":3,"event":"push","head_sha":"closed","head_branch":"fix/closed",
+				"head_repository":{"owner":{"login":"fork"}},"run_started_at":"2026-12-26T06:18:45Z"},
+			{"id":4,"event":"pull_request","head_sha":"open","head_branch":"open",
+				"head_repository":{"owner":{"login":"agoodkind"}},"run_started_at":"2026-12-26T06:18:45Z"},
+			{"id":5,"event":"pull_request","head_sha":"unlisted","head_branch":"unlisted",
+				"head_repository":{"owner":{"login":"agoodkind"}},"run_started_at":"2026-12-26T06:18:45Z"}
 		]}`,
-		"GET /repos/agoodkind/lmd/commits/merged/pulls": `[
-			{"closed_at":"2026-12-26T06:21:30Z","head":{"sha":"merged"}}]`,
-		"GET /repos/agoodkind/lmd/commits/open/pulls": `[
+	}
+	pulls := map[string]string{
+		"fork:fix/closed": `[
+			{"closed_at":"2026-12-26T06:21:30Z","head":{"sha":"closed"}},
+			{"closed_at":null,"head":{"sha":"other"}}]`,
+		"agoodkind:open": `[
 			{"closed_at":"2026-12-26T06:21:30Z","head":{"sha":"open"}},
 			{"closed_at":null,"head":{"sha":"open"}}]`,
-		"GET /repos/agoodkind/lmd/commits/unlisted/pulls": `[]`,
 	}
 
 	var mu sync.Mutex
@@ -48,6 +55,10 @@ func TestCancelClosedPullRequestRunsCancelsOnlyRunsStartedBeforeClose(t *testing
 			}
 
 			body, ok := responses[r.Method+" "+r.URL.Path]
+			if r.URL.Path == "/repos/agoodkind/lmd/pulls" && r.URL.Query().Get("state") == "all" {
+				body, ok = pulls[r.URL.Query().Get("head")]
+			}
+
 			if !ok || (r.URL.Path == "/app/installations" && r.URL.Query().Get("page") == "2") {
 				_, _ = w.Write([]byte(`[]`))
 

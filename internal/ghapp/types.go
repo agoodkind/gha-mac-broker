@@ -42,17 +42,24 @@ type inProgressRunsResponse struct {
 
 // workflowRun is the subset of a workflow run that the sweeps read.
 type workflowRun struct {
-	ID      int64  `json:"id"`
-	Event   string `json:"event"`
-	HeadSHA string `json:"head_sha"`
+	ID         int64  `json:"id"`
+	Event      string `json:"event"`
+	HeadSHA    string `json:"head_sha"`
+	HeadBranch string `json:"head_branch"`
+	// HeadRepository is the fork for a pull request from a fork.
+	HeadRepository struct {
+		Owner struct {
+			Login string `json:"login"`
+		} `json:"owner"`
+	} `json:"head_repository"`
 	// RunStartedAt is the start time of the latest attempt. A rerun updates it.
 	RunStartedAt time.Time `json:"run_started_at"`
 }
 
-// commitPullRequest is the relevant subset of
-// GET /repos/{owner}/{repo}/commits/{sha}/pulls. ClosedAt is nil while the pull
-// request is open.
-type commitPullRequest struct {
+// branchPullRequest is the relevant subset of
+// GET /repos/{owner}/{repo}/pulls?head={owner}:{branch}. ClosedAt is nil while
+// the pull request is open.
+type branchPullRequest struct {
 	ClosedAt *time.Time `json:"closed_at"`
 	Head     struct {
 		SHA string `json:"sha"`
