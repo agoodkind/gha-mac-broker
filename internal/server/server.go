@@ -462,7 +462,12 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		string(payload.Action),
 	)
 	if event == eventPullRequest {
-		logger.InfoContext(r.Context(), "webhook received", "pr", payload.PullRequest.Number)
+		if payload.Action == webhookActionClosed {
+			logger.InfoContext(r.Context(), "webhook received", "pr", payload.PullRequest.Number)
+		} else {
+			logger.DebugContext(r.Context(), "webhook received", "pr", payload.PullRequest.Number)
+		}
+
 		s.handlePullRequestClose(w, r, payload)
 
 		return
@@ -470,13 +475,20 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	job := payload.WorkflowJob
 	logger = logger.With("run_id", job.RunID, "job_id", job.ID)
-	if hasLabel(liveConfig.cfg, job.Labels) {
+	matchingLabel := hasLabel(liveConfig.cfg, job.Labels)
+	if matchingLabel {
 		s.recordRoutedRepo(payload.Repository.FullName)
 		logger = logger.With("fast_sweep_ttl", recentRoutedRepoTTL)
 	}
 
-	logger.InfoContext(
+	webhookLevel := slog.LevelDebug
+	if matchingLabel {
+		webhookLevel = slog.LevelInfo
+	}
+
+	logger.Log(
 		r.Context(),
+		webhookLevel,
 		"webhook received",
 		"labels",
 		job.Labels,
@@ -671,7 +683,7 @@ func (s *Server) dispatchJob(
 	ctx := r.Context()
 	repo := payload.Repository.FullName
 	if !hasLabel(liveConfig.cfg, payload.WorkflowJob.Labels) {
-		logger.InfoContext(ctx, "webhook ignored", "reason", "no matching label")
+		logger.DebugContext(ctx, "webhook ignored", "reason", "no matching label")
 		w.WriteHeader(http.StatusNoContent)
 
 		return
