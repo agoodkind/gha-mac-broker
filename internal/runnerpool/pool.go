@@ -19,6 +19,8 @@ const (
 	defaultRunnerCount       = 3
 	defaultJobsPerVM         = 1
 	defaultWarmRetryDelay    = 5 * time.Second
+	maxWarmRetryDelay        = 10 * time.Minute
+	warmRetryBackoffFactor   = 2
 	defaultReconcileInterval = time.Minute
 	// defaultMaxBind is the absolute bind ceiling: a slot bound longer than this
 	// is recycled regardless of whether the guest still reports its execution
@@ -415,6 +417,7 @@ func (p *Pool) snapshotLocked() Snapshot {
 		RunnerCount: p.options.RunnerCount,
 		Idle:        0,
 		Busy:        0,
+		Warming:     0,
 		Queued:      len(p.queue),
 		Healthy:     p.started && !p.shuttingDown,
 		Starting:    !p.started && !p.shuttingDown,
@@ -427,6 +430,10 @@ func (p *Pool) snapshotLocked() Snapshot {
 	activeSlots := 0
 
 	for _, state := range p.states {
+		if state.warming {
+			snapshot.Warming++
+		}
+
 		alive := state.vm != nil && !state.recycle && state.lastErr == nil
 		if alive {
 			activeSlots += len(state.slots)
@@ -845,6 +852,8 @@ func (p *Pool) waitForWorkerRecycleOrShutdown(
 }
 
 func (p *Pool) warmWorker(ctx context.Context, index int) (*broker.WarmVM, int, bool) {
+	var retryDelay time.Duration
+
 	for {
 		p.markWarming(index)
 		id := p.nextID()
@@ -858,9 +867,21 @@ func (p *Pool) warmWorker(ctx context.Context, index int) (*broker.WarmVM, int, 
 			return vm, slotCount, true
 		}
 
+		retryDelay = nextWarmRetryDelay(retryDelay, warmRetryDelay)
 		p.markWarmError(index, err)
-		slog.WarnContext(ctx, "runnerpool warm failed", "err", err, "worker", index, "id", id)
-		timer := time.NewTimer(warmRetryDelay)
+		slog.WarnContext(
+			ctx,
+			"runnerpool warm failed",
+			"err",
+			err,
+			"worker",
+			index,
+			"id",
+			id,
+			"retry_delay",
+			retryDelay,
+		)
+		timer := time.NewTimer(retryDelay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -868,6 +889,24 @@ func (p *Pool) warmWorker(ctx context.Context, index int) (*broker.WarmVM, int, 
 		case <-timer.C:
 		}
 	}
+}
+
+func nextWarmRetryDelay(current time.Duration, base time.Duration) time.Duration {
+	if base <= 0 {
+		base = defaultWarmRetryDelay
+	}
+
+	if current < base {
+		return base
+	}
+
+	capDelay := max(maxWarmRetryDelay, base)
+	next := current * warmRetryBackoffFactor
+	if next > capDelay {
+		return capDelay
+	}
+
+	return next
 }
 
 func (p *Pool) warmRequestOptions() (string, int, time.Duration) {

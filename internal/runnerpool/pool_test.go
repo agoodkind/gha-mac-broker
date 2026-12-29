@@ -2081,3 +2081,26 @@ func TestNewJobDrainStallRecyclesVM(t *testing.T) {
 		t.Fatalf("torn VMs after drain stall = %v, want [%s]", torn, firstVM)
 	}
 }
+
+func TestNextWarmRetryDelayBacksOffAndCaps(t *testing.T) {
+	base := 5 * time.Second
+	want := []time.Duration{
+		5 * time.Second,
+		10 * time.Second,
+		20 * time.Second,
+		40 * time.Second,
+		80 * time.Second,
+		160 * time.Second,
+		320 * time.Second,
+		maxWarmRetryDelay,
+		maxWarmRetryDelay,
+	}
+	var cur time.Duration
+
+	for step, expected := range want {
+		cur = nextWarmRetryDelay(cur, base)
+		if cur != expected {
+			t.Fatalf("step %d delay = %v, want %v", step, cur, expected)
+		}
+	}
+}

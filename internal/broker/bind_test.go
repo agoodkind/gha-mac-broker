@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -819,5 +821,110 @@ func TestReapBootCommandWaitsForExitedProcess(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("boot command reaper did not finish")
+	}
+}
+
+func TestEnsureGoldenDedupSerializesConcurrentWorkers(t *testing.T) {
+	synctest.Test(
+		t,
+		func(t *testing.T) {
+			binder := New(config.Default(), nil, nil)
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var calls int
+			var mu sync.Mutex
+
+			binder.ensureGolden = func(
+				_ context.Context,
+				_ *config.Config,
+				_ string,
+				_ string,
+			) (string, error) {
+				mu.Lock()
+				calls++
+				mu.Unlock()
+				close(started)
+				<-release
+
+				return "gha-golden-test", nil
+			}
+
+			var wg sync.WaitGroup
+			results := make([]string, 2)
+			errs := make([]error, 2)
+
+			for i := range 2 {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					if idx == 1 {
+						<-started
+					}
+
+					results[idx], errs[idx] = binder.ensureGoldenDedup(
+						context.Background(),
+						config.Default(),
+						"ghcr.io/cirruslabs/macos-tahoe-xcode:27.2",
+						fmt.Sprintf("w-%d", idx),
+					)
+				}(
+					i,
+				)
+			}
+
+			<-started
+			synctest.Wait()
+			close(release)
+			wg.Wait()
+
+			if calls != 1 {
+				t.Fatalf("ensureGolden calls = %d, want 1", calls)
+			}
+
+			for i := range 2 {
+				if errs[i] != nil || results[i] != "gha-golden-test" {
+					t.Fatalf(
+						"worker %d result = (%q, %v), want (gha-golden-test, nil)",
+						i,
+						results[i],
+						errs[i],
+					)
+				}
+			}
+		},
+	)
+}
+
+func TestPruneOldRunLogsRemovesOnlyExpiredRunLogs(t *testing.T) {
+	dir := t.TempDir()
+	oldLog := filepath.Join(dir, "run-old.log")
+	freshLog := filepath.Join(dir, "run-fresh.log")
+
+	otherFile := filepath.Join(dir, "notes.txt")
+	for _, p := range []string{oldLog, freshLog, otherFile} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	oldTime := time.Now().Add(-10 * 24 * time.Hour)
+	if err := os.Chtimes(oldLog, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes oldLog: %v", err)
+	}
+
+	if err := os.Chtimes(otherFile, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes otherFile: %v", err)
+	}
+
+	pruneOldRunLogs(dir, time.Now().Add(-7*24*time.Hour))
+
+	if _, err := os.Stat(oldLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old run log should be removed, stat err = %v", err)
+	}
+
+	for _, keep := range []string{freshLog, otherFile} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("expected %s to remain: %v", keep, err)
+		}
 	}
 }

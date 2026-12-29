@@ -27,9 +27,11 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"goodkind.io/gha-mac-broker/internal/config"
+	"goodkind.io/gha-mac-broker/internal/fastpull"
 	"goodkind.io/gha-mac-broker/internal/ghapp"
 	"goodkind.io/gha-mac-broker/internal/golden"
 	"goodkind.io/gha-mac-broker/internal/guestproto"
+	"goodkind.io/gha-mac-broker/internal/skopeo"
 	"goodkind.io/gha-mac-broker/internal/tart"
 )
 
@@ -62,6 +64,9 @@ const drainReconnectBackoff = time.Second
 // is a var so tests can shorten it.
 var drainIdleTimeout = 45 * time.Second
 
+// runLogRetentionAge bounds how long per-VM run logs stay in Library/Logs.
+const runLogRetentionAge = 7 * 24 * time.Hour
+
 // hostProtocolMajor is the guest-agent protocol version this host speaks. A
 // mismatch means the VM runs an incompatible agent and is skipped.
 const hostProtocolMajor = uint32(1)
@@ -74,13 +79,17 @@ func (binding SlotBinding) HasJobMetadata() bool {
 // New builds a Binder from its collaborators.
 func New(cfg *config.Config, gh *ghapp.Client, vm *tart.Tart) *Binder {
 	binder := &Binder{
-		cfgMu:     sync.RWMutex{},
-		cfg:       cfg,
-		gh:        gh,
-		vm:        vm,
-		dialGuest: nil,
-		guestFor:  nil,
+		cfgMu:        sync.RWMutex{},
+		cfg:          cfg,
+		gh:           gh,
+		vm:           vm,
+		goldenMu:     sync.Mutex{},
+		goldenCalls:  make(map[string]*goldenCall),
+		ensureGolden: nil,
+		dialGuest:    nil,
+		guestFor:     nil,
 	}
+	binder.ensureGolden = binder.defaultEnsureGolden
 	binder.dialGuest = newGuestClientAdapter
 	binder.guestFor = binder.resolveGuest
 
@@ -116,14 +125,7 @@ func (b *Binder) Warm(
 	vmName := cfg.Tart.VMNamePrefix + "-" + id
 	slog.InfoContext(ctx, "warming vm", "vm", vmName, "image", image, "slot_count", slotCount)
 
-	goldenName, err := golden.New(b.vm).EnsureGolden(
-		ctx,
-		golden.EnsureOptions{
-			Image:         image,
-			BuildVM:       golden.NameForImage(image) + "-build-" + id,
-			RunnerVersion: "",
-		},
-	)
+	goldenName, err := b.ensureGoldenDedup(ctx, cfg, image, id)
 	if err != nil {
 		slog.ErrorContext(ctx, "ensure golden failed", "err", err, "image", image)
 		return nil, fmt.Errorf("broker: ensure golden for %s: %w", image, err)
@@ -799,7 +801,34 @@ func openRunLog(
 		return nil, logPath, fmt.Errorf("open run log: %w", err)
 	}
 
+	pruneOldRunLogs(logDir, time.Now().Add(-runLogRetentionAge))
+
 	return file, logPath, nil
+}
+
+func pruneOldRunLogs(logDir string, cutoff time.Time) {
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+
+		name := entry.Name()
+		if !strings.HasPrefix(name, "run-") || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+
+		info, err := entry.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+
+		_ = os.Remove(filepath.Join(logDir, name))
+	}
 }
 
 func safeLogName(name string) string {
@@ -916,17 +945,25 @@ func (b *Binder) Adopt(
 	prefix := cfg.Tart.VMNamePrefix + "-"
 
 	names := make([]string, 0, len(entries))
+	stoppedOrphans := make([]string, 0)
+
 	for _, entry := range entries {
 		if !strings.HasPrefix(entry.Name, prefix) {
 			continue
 		}
 
 		if !strings.EqualFold(entry.State, "running") {
+			if strings.EqualFold(entry.State, "stopped") {
+				stoppedOrphans = append(stoppedOrphans, entry.Name)
+			}
+
 			continue
 		}
 
 		names = append(names, entry.Name)
 	}
+
+	b.reapStoppedOrphans(context.WithoutCancel(ctx), stoppedOrphans)
 
 	sort.Strings(names)
 	busyCandidates, idleCandidates := b.adoptionCandidates(ctx, image, names, slotCount)
@@ -1062,6 +1099,122 @@ func reattachSlots(response *guestproto.ReattachResponse, slotCount int) []SlotB
 	}
 
 	return bindings
+}
+
+func (b *Binder) ensureGoldenDedup(
+	ctx context.Context,
+	cfg *config.Config,
+	image string,
+	id string,
+) (string, error) {
+	b.goldenMu.Lock()
+	if b.goldenCalls == nil {
+		b.goldenCalls = make(map[string]*goldenCall)
+	}
+
+	if call, ok := b.goldenCalls[image]; ok {
+		b.goldenMu.Unlock()
+		select {
+		case <-call.done:
+			return call.goldenName, call.err
+		case <-ctx.Done():
+			slog.WarnContext(
+				ctx,
+				"canceled waiting for shared golden ensure",
+				"err",
+				ctx.Err(),
+				"image",
+				image,
+			)
+
+			return "", fmt.Errorf("wait for golden ensure %s: %w", image, ctx.Err())
+		}
+	}
+
+	call := &goldenCall{
+		done:       make(chan struct{}),
+		goldenName: "",
+		err:        nil,
+	}
+	b.goldenCalls[image] = call
+	b.goldenMu.Unlock()
+
+	ensureFn := b.ensureGolden
+	if ensureFn == nil {
+		ensureFn = b.defaultEnsureGolden
+	}
+
+	goldenName, err := ensureFn(ctx, cfg, image, id)
+	call.goldenName = goldenName
+	call.err = err
+	close(call.done)
+
+	b.goldenMu.Lock()
+	delete(b.goldenCalls, image)
+	b.goldenMu.Unlock()
+
+	return goldenName, err
+}
+
+func (b *Binder) defaultEnsureGolden(
+	ctx context.Context,
+	cfg *config.Config,
+	image string,
+	id string,
+) (string, error) {
+	opts := []golden.Option{golden.WithGoldenBudget(cfg.Tart.GoldenBudget)}
+	if stager := binderFastPullStager(cfg); stager != nil {
+		opts = append(opts, golden.WithBaseStager(stager))
+	}
+
+	goldenName, err := golden.New(b.vm, opts...).EnsureGolden(
+		ctx,
+		golden.EnsureOptions{
+			Image:         image,
+			BuildVM:       golden.NameForImage(image) + "-build-" + id,
+			RunnerVersion: "",
+		},
+	)
+	if err != nil {
+		slog.ErrorContext(ctx, "default ensure golden failed", "err", err, "image", image)
+		return "", fmt.Errorf("ensure golden %s: %w", image, err)
+	}
+
+	return goldenName, nil
+}
+
+func binderFastPullStager(cfg *config.Config) *fastpull.Stager {
+	if cfg == nil || (cfg.Tart.FastPull != nil && !*cfg.Tart.FastPull) {
+		return nil
+	}
+
+	return fastpull.New(fastpull.Options{
+		Copier: skopeo.New("skopeo", cfg.Tart.FastPullParallel),
+		Dir:    cfg.Tart.FastPullDir,
+	})
+}
+
+func (b *Binder) reapStoppedOrphans(ctx context.Context, names []string) {
+	reaped := make([]string, 0, len(names))
+	for _, name := range names {
+		if err := b.vm.Delete(ctx, name); err != nil {
+			slog.WarnContext(ctx, "delete stopped orphan vm failed", "err", err, "vm", name)
+			continue
+		}
+
+		reaped = append(reaped, name)
+	}
+
+	if len(reaped) > 0 {
+		slog.InfoContext(
+			ctx,
+			"adoption reaped stopped orphan vms",
+			"count",
+			len(reaped),
+			"vms",
+			reaped,
+		)
+	}
 }
 
 // DeleteGolden removes the derived golden for image from disk.

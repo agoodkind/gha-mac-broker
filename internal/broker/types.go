@@ -64,13 +64,28 @@ type AdoptedVM struct {
 	Slots []SlotBinding
 }
 
+// goldenCall deduplicates concurrent EnsureGolden calls for one image.
+type goldenCall struct {
+	done       chan struct{}
+	goldenName string
+	err        error
+}
+
 // Binder uses the guest agent for job execution and adoption.
 // It uses Tart for VM lifecycle operations.
 type Binder struct {
-	cfgMu sync.RWMutex
-	cfg   *config.Config
-	gh    *ghapp.Client
-	vm    *tart.Tart
+	cfgMu       sync.RWMutex
+	cfg         *config.Config
+	gh          *ghapp.Client
+	vm          *tart.Tart
+	goldenMu    sync.Mutex
+	goldenCalls map[string]*goldenCall
+	// ensureGolden builds or verifies the golden VM for image. Tests override it
+	// to verify concurrent singleflight deduplication without invoking Tart.
+	ensureGolden func(ctx context.Context, cfg *config.Config, image string, id string) (
+		string,
+		error,
+	)
 	// dialGuest builds a guest-agent client from a connection dialer and token.
 	// It is a field so tests can stub the transport.
 	dialGuest func(ctx context.Context, dial guesttransport.GuestDialer, token string) guestConn
