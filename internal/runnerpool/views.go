@@ -30,6 +30,7 @@ type Snapshot struct {
 	RunnerCount int  `json:"runner_count"`
 	Idle        int  `json:"idle"`
 	Busy        int  `json:"busy"`
+	Warming     int  `json:"warming"`
 	Queued      int  `json:"queued"`
 	Healthy     bool `json:"healthy"`
 	// Starting is true until the pool adopts running VMs and starts its workers.

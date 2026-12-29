@@ -26,6 +26,10 @@ const (
 	// goldenStagingSuffix identifies the snapshot verified before promotion.
 	goldenStagingSuffix = "-staging"
 	probeCleanupTimeout = 30 * time.Second
+	// minRemotePullFreeBytes guards against starting a 70+ GB remote OCI pull
+	// when the host data volume cannot fit the downloaded image.
+	minRemotePullFreeBytes uint64 = 100 << 30
+	bytesPerGiBShift              = 30
 )
 
 // tarter is the VM substrate the builder drives; *tart.Tart satisfies it. It is
@@ -59,6 +63,9 @@ type Builder struct {
 	base          BaseStager
 	runnerDigest  runnerTarballDigester
 	resolveRunner func(ctx context.Context) (string, error)
+	freeBytes     func(ctx context.Context, path string) (uint64, error)
+	minFreeBytes  uint64
+	goldenBudget  int
 }
 
 // Options configures a golden build.

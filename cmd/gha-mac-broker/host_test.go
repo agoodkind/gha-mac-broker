@@ -34,6 +34,8 @@ func (p *stubPool) Enqueue(_ context.Context, job runnerpool.Job) error {
 
 func (p *stubPool) Ready() bool { return p.ready }
 
+func (p *stubPool) Snapshot() runnerpool.Snapshot { return runnerpool.Snapshot{Ready: p.ready} }
+
 func (p *stubPool) Status(_ context.Context) (runnerpool.Snapshot, []runnerpool.WorkerView) {
 	return runnerpool.Snapshot{Ready: p.ready}, nil
 }

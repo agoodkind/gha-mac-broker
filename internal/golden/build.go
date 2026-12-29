@@ -33,6 +33,12 @@ func WithBaseStager(s BaseStager) Option {
 	return func(b *Builder) { b.base = s }
 }
 
+// WithGoldenBudget limits how many permanent gha-golden-* VMs remain on disk
+// after promoting a rebuilt golden image. Non-positive values disable pruning.
+func WithGoldenBudget(budget int) Option {
+	return func(b *Builder) { b.goldenBudget = budget }
+}
+
 // New returns a Builder driving the given VM substrate.
 func New(vm tarter, opts ...Option) *Builder {
 	builder := &Builder{
@@ -40,6 +46,9 @@ func New(vm tarter, opts ...Option) *Builder {
 		base:          nil,
 		runnerDigest:  downloadRunnerTarballDigest,
 		resolveRunner: ResolveRunnerVersion,
+		freeBytes:     defaultFreeBytesFunc(),
+		minFreeBytes:  minRemotePullFreeBytes,
+		goldenBudget:  0,
 	}
 
 	for _, opt := range opts {
@@ -100,6 +109,7 @@ func (b *Builder) EnsureGolden(ctx context.Context, opts EnsureOptions) (string,
 		return "", fmt.Errorf("golden: list VMs: %w", err)
 	}
 
+	localReuseSource := ""
 	if slices.Contains(names, goldenName) {
 		cachedErr := b.checkCachedGolden(ctx, goldenName, opts)
 		if cachedErr == nil {
@@ -114,12 +124,13 @@ func (b *Builder) EnsureGolden(ctx context.Context, opts EnsureOptions) (string,
 		}
 
 		slog.InfoContext(ctx, "golden stale; rebuilding", "golden", goldenName, "err", cachedErr)
+		localReuseSource = goldenName
 		// The stale golden stays in place until Build snapshots, verifies, and
 		// promotes its replacement, so a failed rebuild leaves the pool a working
 		// golden to clone.
 	}
 
-	if err := b.Build(
+	if err := b.buildWithReuse(
 		ctx,
 		Options{
 			BaseImage:     opts.Image,
@@ -128,6 +139,7 @@ func (b *Builder) EnsureGolden(ctx context.Context, opts EnsureOptions) (string,
 			RunnerVersion: opts.RunnerVersion,
 			BinaryPath:    "",
 		},
+		localReuseSource,
 	); err != nil {
 		slog.ErrorContext(
 			ctx,
@@ -320,6 +332,14 @@ func ResolveRunnerVersion(ctx context.Context) (string, error) {
 // Build runs the full golden build and self-verification. On any step failure it
 // tears down scratch VMs and returns; on success the golden is ready and proven.
 func (b *Builder) Build(ctx context.Context, opts Options) error {
+	return b.buildWithReuse(ctx, opts, "")
+}
+
+func (b *Builder) buildWithReuse(
+	ctx context.Context,
+	opts Options,
+	localReuseSource string,
+) error {
 	slog.InfoContext(
 		ctx,
 		"building golden",
@@ -346,12 +366,74 @@ func (b *Builder) Build(ctx context.Context, opts Options) error {
 	}
 
 	defer func() { _ = os.RemoveAll(scratchDir) }()
+	runner := RunnerReceipt{Version: runnerVersion, TarballDigest: runnerDigest}
+
+	if localReuseSource != "" {
+		slog.InfoContext(
+			ctx,
+			"golden phase: attempting local copy-on-write rebuild from existing golden",
+			"golden",
+			opts.GoldenName,
+			"source",
+			localReuseSource,
+		)
+		localErr := b.buildFromCloneSource(
+			ctx,
+			opts,
+			localReuseSource,
+			false,
+			scratchDir,
+			mountBinary,
+			fingerprint,
+			runner,
+		)
+		if localErr == nil {
+			return nil
+		}
+
+		slog.WarnContext(
+			ctx,
+			"local golden rebuild failed; falling back to base image pull",
+			"err",
+			localErr,
+			"golden",
+			opts.GoldenName,
+			"source",
+			localReuseSource,
+		)
+	}
+
+	if err := b.checkRemotePullDiskSpace(ctx, opts.BaseImage); err != nil {
+		return err
+	}
 
 	cloneSource, insecure, stop := b.stageCloneSource(ctx, opts.BaseImage)
 	if insecure {
 		defer stop()
 	}
 
+	return b.buildFromCloneSource(
+		ctx,
+		opts,
+		cloneSource,
+		insecure,
+		scratchDir,
+		mountBinary,
+		fingerprint,
+		runner,
+	)
+}
+
+func (b *Builder) buildFromCloneSource(
+	ctx context.Context,
+	opts Options,
+	cloneSource string,
+	insecure bool,
+	scratchDir string,
+	mountBinary string,
+	fingerprint string,
+	runner RunnerReceipt,
+) error {
 	dirs := []tart.DirMount{{Name: provisionMountName, Path: scratchDir}}
 	slog.InfoContext(
 		ctx,
@@ -377,8 +459,8 @@ func (b *Builder) Build(ctx context.Context, opts Options) error {
 	if err := b.provision(
 		ctx,
 		opts.BuildVM,
-		runnerVersion,
-		runnerDigest,
+		runner.Version,
+		runner.TarballDigest,
 		mountBinary,
 		fingerprint,
 	); err != nil {
@@ -405,12 +487,7 @@ func (b *Builder) Build(ctx context.Context, opts Options) error {
 
 	_ = boot.Process.Kill()
 
-	return b.snapshotAndPromote(
-		ctx,
-		opts,
-		fingerprint,
-		RunnerReceipt{Version: runnerVersion, TarballDigest: runnerDigest},
-	)
+	return b.snapshotAndPromote(ctx, opts, fingerprint, runner)
 }
 
 func (b *Builder) stageCloneSource(ctx context.Context, image string) (string, bool, func()) {
@@ -477,7 +554,13 @@ func (b *Builder) snapshotAndPromote(
 		staging,
 	)
 
-	return b.promote(ctx, staging, opts.GoldenName)
+	if err := b.promote(ctx, staging, opts.GoldenName); err != nil {
+		return err
+	}
+
+	b.pruneOldGoldens(ctx, opts.GoldenName, b.goldenBudget)
+
+	return nil
 }
 
 // promote replaces the live golden with the verified staging image using a fast

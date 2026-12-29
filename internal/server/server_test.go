@@ -83,6 +83,13 @@ func (p *testPool) Ready() bool {
 	return p.ready
 }
 
+func (p *testPool) Snapshot() runnerpool.Snapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return p.snapshot
+}
+
 func (p *testPool) Status(_ context.Context) (runnerpool.Snapshot, []runnerpool.WorkerView) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1379,5 +1386,39 @@ func TestRequireBearer(t *testing.T) {
 	protected.ServeHTTP(closedRec, closedReq)
 	if closedRec.Code != http.StatusUnauthorized {
 		t.Fatalf("empty configured token = %d, want 401", closedRec.Code)
+	}
+}
+
+func TestCapacityReportsHealthyAndWarmingCounts(t *testing.T) {
+	pool := &testPool{
+		ready: false,
+		snapshot: runnerpool.Snapshot{
+			RunnerCount: 2,
+			Idle:        0,
+			Busy:        0,
+			Warming:     2,
+			Healthy:     false,
+		},
+	}
+	srv := New(
+		testSecret,
+		newTestConfig(),
+		testCapacityToken,
+		nil,
+		pool,
+		hostedload.NewTracker(),
+		nil,
+	)
+	resp := capacityRequest(t, srv, "/capacity?repo=owner/repo")
+	if resp.Available {
+		t.Fatal("available = true, want false")
+	}
+
+	if resp.Healthy {
+		t.Fatal("healthy = true, want false")
+	}
+
+	if resp.Warming != 2 {
+		t.Fatalf("warming = %d, want 2", resp.Warming)
 	}
 }

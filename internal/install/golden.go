@@ -40,7 +40,11 @@ func buildGoldenIfAbsent(ctx context.Context, cfg *config.Config) error {
 	}
 
 	vm := tart.New(cfg.Tart.Binary)
-	builder := golden.New(vm, golden.WithBaseStager(stager))
+	builder := golden.New(
+		vm,
+		golden.WithBaseStager(stager),
+		golden.WithGoldenBudget(cfg.Tart.GoldenBudget),
+	)
 	goldenName := golden.NameForImage(cfg.Tart.BaseImage)
 	if _, err := builder.EnsureGolden(
 		ctx,

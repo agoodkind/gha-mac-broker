@@ -375,3 +375,28 @@ func TestIPRejectsNonAddress(t *testing.T) {
 		t.Fatal("IP should reject a non-IP result")
 	}
 }
+
+func TestCloneDeadlineForSource(t *testing.T) {
+	if got := cloneDeadlineForSource("gha-golden-macos-tahoe-xcode-27.2"); got != cloneDeadline {
+		t.Fatalf("local clone deadline = %v, want %v", got, cloneDeadline)
+	}
+
+	for _, ref := range []string{
+		"ghcr.io/cirruslabs/macos-tahoe-xcode:27.2",
+		"localhost:50000/cirruslabs/macos-tahoe-xcode:27.2",
+	} {
+		if got := cloneDeadlineForSource(ref); got != remoteCloneDeadline {
+			t.Fatalf("remote clone deadline for %q = %v, want %v", ref, got, remoteCloneDeadline)
+		}
+	}
+}
+
+func TestIsExpectedDeleteMiss(t *testing.T) {
+	if !isExpectedDeleteMiss([]string{"delete", "vm-1"}, `the specified VM "vm-1" does not exist`) {
+		t.Fatal("expected delete miss to be recognized")
+	}
+
+	if isExpectedDeleteMiss([]string{"clone", "a", "b"}, "does not exist") {
+		t.Fatal("non-delete command should not match delete miss")
+	}
+}

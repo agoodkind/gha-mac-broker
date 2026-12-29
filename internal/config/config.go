@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -384,7 +385,7 @@ func (c *Config) applyDefaults() {
 	}
 
 	if c.Metrics.DiskPath == "" {
-		c.Metrics.DiskPath = "/"
+		c.Metrics.DiskPath = DefaultDiskPath()
 	}
 
 	if c.Metrics.Enabled == nil {
@@ -397,6 +398,21 @@ func (c *Config) applyDefaults() {
 	if len(c.Labels) == 0 {
 		c.Labels = []string{"self-hosted", "macOS", "ARM64", "agk-local-macos-26"}
 	}
+}
+
+const macOSDataVolumePath = "/System/Volumes/Data"
+
+// DefaultDiskPath returns the volume path to measure for host disk metrics.
+// On macOS APFS hosts, / measures the read-only system volume while VM and
+// cache data live on /System/Volumes/Data.
+func DefaultDiskPath() string {
+	if runtime.GOOS == "darwin" {
+		if info, err := os.Stat(macOSDataVolumePath); err == nil && info.IsDir() {
+			return macOSDataVolumePath
+		}
+	}
+
+	return "/"
 }
 
 func (c *Config) validate() error {

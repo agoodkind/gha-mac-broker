@@ -450,8 +450,8 @@ private_key_path = "/tmp/key.pem"
 		t.Errorf("default metrics interval = %s, want 60s", time.Duration(cfg.Metrics.Interval))
 	}
 
-	if cfg.Metrics.DiskPath != "/" {
-		t.Errorf("default metrics disk_path = %q, want /", cfg.Metrics.DiskPath)
+	if wantDiskPath := DefaultDiskPath(); cfg.Metrics.DiskPath != wantDiskPath {
+		t.Errorf("default metrics disk_path = %q, want %q", cfg.Metrics.DiskPath, wantDiskPath)
 	}
 
 	if cfg.Metrics.Enabled == nil {

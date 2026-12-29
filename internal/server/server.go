@@ -40,6 +40,7 @@ const pullRequestCancelTimeout = 60 * time.Second
 type pooler interface {
 	Enqueue(ctx context.Context, job runnerpool.Job) error
 	Ready() bool
+	Snapshot() runnerpool.Snapshot
 	Status(ctx context.Context) (runnerpool.Snapshot, []runnerpool.WorkerView)
 	JobStarted(jobID int64)
 	JobCompleted(jobID int64)
@@ -113,6 +114,8 @@ type webhookPRField struct {
 type capacityResponse struct {
 	Available  bool `json:"available"`
 	HostedFree bool `json:"hosted_free"`
+	Healthy    bool `json:"healthy"`
+	Warming    int  `json:"warming"`
 }
 
 type statusResponse struct {
@@ -459,7 +462,12 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		string(payload.Action),
 	)
 	if event == eventPullRequest {
-		logger.InfoContext(r.Context(), "webhook received", "pr", payload.PullRequest.Number)
+		if payload.Action == webhookActionClosed {
+			logger.InfoContext(r.Context(), "webhook received", "pr", payload.PullRequest.Number)
+		} else {
+			logger.DebugContext(r.Context(), "webhook received", "pr", payload.PullRequest.Number)
+		}
+
 		s.handlePullRequestClose(w, r, payload)
 
 		return
@@ -467,13 +475,20 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	job := payload.WorkflowJob
 	logger = logger.With("run_id", job.RunID, "job_id", job.ID)
-	if hasLabel(liveConfig.cfg, job.Labels) {
+	matchingLabel := hasLabel(liveConfig.cfg, job.Labels)
+	if matchingLabel {
 		s.recordRoutedRepo(payload.Repository.FullName)
 		logger = logger.With("fast_sweep_ttl", recentRoutedRepoTTL)
 	}
 
-	logger.InfoContext(
+	webhookLevel := slog.LevelDebug
+	if matchingLabel {
+		webhookLevel = slog.LevelInfo
+	}
+
+	logger.Log(
 		r.Context(),
+		webhookLevel,
 		"webhook received",
 		"labels",
 		job.Labels,
@@ -668,7 +683,7 @@ func (s *Server) dispatchJob(
 	ctx := r.Context()
 	repo := payload.Repository.FullName
 	if !hasLabel(liveConfig.cfg, payload.WorkflowJob.Labels) {
-		logger.InfoContext(ctx, "webhook ignored", "reason", "no matching label")
+		logger.DebugContext(ctx, "webhook ignored", "reason", "no matching label")
 		w.WriteHeader(http.StatusNoContent)
 
 		return
@@ -736,8 +751,18 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 	// pool is running. The pool warms every VM on cfg.Tart.BaseImage, so a
 	// mappable-but-different tag cannot be served and must route to hosted.
 	tag, ok := liveConfig.cfg.ResolveImage(macos, xcode)
+	snapshot := s.pool.Snapshot()
 	if !ok || tag != liveConfig.cfg.Tart.BaseImage {
-		writeJSON(w, capacityResponse{Available: false, HostedFree: hostedFree})
+		writeJSON(
+			w,
+			capacityResponse{
+				Available:  false,
+				HostedFree: hostedFree,
+				Healthy:    snapshot.Healthy,
+				Warming:    snapshot.Warming,
+			},
+		)
+
 		return
 	}
 
@@ -746,7 +771,15 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 		s.recordRoutedRepo(repo)
 	}
 
-	writeJSON(w, capacityResponse{Available: available, HostedFree: hostedFree})
+	writeJSON(
+		w,
+		capacityResponse{
+			Available:  available,
+			HostedFree: hostedFree,
+			Healthy:    snapshot.Healthy,
+			Warming:    snapshot.Warming,
+		},
+	)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {

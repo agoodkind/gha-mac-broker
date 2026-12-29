@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"goodkind.io/gha-mac-broker/internal/logging"
 )
 
 type httpPanicError struct {
@@ -48,6 +50,10 @@ func Serve(
 
 	var casLANErrCh <-chan error
 	if srv, ok := handler.(*Server); ok {
+		if logCloser := logging.SetupDaemon(); logCloser != nil {
+			defer func() { _ = logCloser.Close() }()
+		}
+
 		var casErr error
 		casLANErrCh, casErr = srv.startCAS(casCtx, shutdownTimeout)
 		if casErr != nil {

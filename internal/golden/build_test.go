@@ -40,9 +40,11 @@ type stubStager struct {
 	ref     string
 	err     error
 	stopped bool
+	called  bool
 }
 
 func (s *stubStager) Stage(_ context.Context, _ string) (string, func(), error) {
+	s.called = true
 	if s.err != nil {
 		return "", nil, s.err
 	}
@@ -742,5 +744,102 @@ func TestVerifyRejectsFingerprintMismatch(t *testing.T) {
 
 	if !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("verify error = %q, want a fingerprint mismatch message", err.Error())
+	}
+}
+
+func TestEnsureGoldenReusesLocalGoldenBeforeRemotePull(t *testing.T) {
+	image := "ghcr.io/cirruslabs/macos-tahoe-xcode:27.2"
+	goldenName := NameForImage(image)
+	s := &stubTart{
+		names:            []string{goldenName},
+		bakedFingerprint: "stale-fingerprint",
+	}
+	stager := &stubStager{ref: "localhost:50000/cirruslabs/macos-tahoe-xcode:27.2"}
+	b := New(s, WithBaseStager(stager))
+	b.runnerDigest = fakeDigester
+
+	got, err := b.EnsureGolden(
+		context.Background(),
+		EnsureOptions{
+			Image:         image,
+			BuildVM:       goldenName + "-build",
+			RunnerVersion: "2.99.0",
+		},
+	)
+	if err != nil {
+		t.Fatalf("EnsureGolden: %v", err)
+	}
+
+	if got != goldenName {
+		t.Fatalf("golden name = %q, want %q", got, goldenName)
+	}
+
+	if stager.called {
+		t.Fatal("stager should not run when local golden copy-on-write rebuild succeeds")
+	}
+
+	for _, src := range s.cloneFrom {
+		if src == image {
+			t.Fatalf(
+				"remote base image %q should not be cloned during local reuse, cloneFrom = %v",
+				image,
+				s.cloneFrom,
+			)
+		}
+	}
+}
+
+func TestBuildFailsClosedOnInsufficientDiskSpaceForRemotePull(t *testing.T) {
+	image := "ghcr.io/cirruslabs/macos-tahoe-xcode:27.2"
+	goldenName := NameForImage(image)
+	s := &stubTart{names: []string{}}
+	b := New(s)
+	b.runnerDigest = fakeDigester
+	b.freeBytes = func(context.Context, string) (uint64, error) { return 50 << 30, nil }
+
+	err := b.Build(
+		context.Background(),
+		Options{
+			BaseImage:     image,
+			GoldenName:    goldenName,
+			BuildVM:       goldenName + "-build",
+			RunnerVersion: "2.99.0",
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "insufficient free disk space") {
+		t.Fatalf("Build error = %v, want insufficient free disk space error", err)
+	}
+
+	if len(s.cloneFrom) != 0 {
+		t.Fatalf("remote clone should not start under low disk space, cloneFrom = %v", s.cloneFrom)
+	}
+}
+
+func TestPruneOldGoldensEnforcesBudget(t *testing.T) {
+	s := &stubTart{
+		names: []string{
+			"gha-golden-macos-sonoma-xcode-15.4",
+			"gha-golden-macos-tahoe-xcode-26.5",
+			"gha-golden-macos-tahoe-xcode-27.2",
+			"gha-golden-macos-tahoe-xcode-27.2-build",
+			"lab125-isp",
+		},
+	}
+	b := New(s)
+	b.pruneOldGoldens(context.Background(), "gha-golden-macos-tahoe-xcode-27.2", 1)
+
+	for _, wantDeleted := range []string{
+		"gha-golden-macos-sonoma-xcode-15.4",
+		"gha-golden-macos-tahoe-xcode-26.5",
+	} {
+		if !containsString(s.deleted, wantDeleted) {
+			t.Fatalf("expected %q to be pruned, deleted = %v", wantDeleted, s.deleted)
+		}
+	}
+
+	for _, keep := range []string{"gha-golden-macos-tahoe-xcode-27.2", "lab125-isp"} {
+		if containsString(s.deleted, keep) {
+			t.Fatalf("did not expect %q to be deleted, deleted = %v", keep, s.deleted)
+		}
 	}
 }
