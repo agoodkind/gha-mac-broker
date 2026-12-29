@@ -31,8 +31,11 @@ const (
 // operation time: clone is minute-scale, teardown and list are second-scale. The
 // detached boot is deliberately excluded; it is the VM's lifetime process.
 const (
-	// cloneDeadline bounds a copy-on-write `tart clone` of a golden image.
+	// cloneDeadline bounds a local copy-on-write `tart clone`.
 	cloneDeadline = 10 * time.Minute
+	// remoteCloneDeadline bounds a remote OCI `tart clone` that pulls tens of
+	// gigabytes over the network or loopback registry.
+	remoteCloneDeadline = 45 * time.Minute
 	// stopDeadline bounds a graceful `tart stop`.
 	stopDeadline = 2 * time.Minute
 	// deleteDeadline bounds a `tart delete`.
@@ -184,16 +187,29 @@ func execRunner(ctx context.Context, bin string, args ...string) ([]byte, error)
 	cmd.Stderr = &out
 	if err := runProcessGroup(ctx, cmd); err != nil {
 		loggedArgs, loggedOutput := tartCommandLogValues(args, out.Bytes())
-		slog.ErrorContext(
-			ctx,
-			"tart command failed",
-			"err",
-			err,
-			"args",
-			loggedArgs,
-			"output",
-			loggedOutput,
-		)
+		if isExpectedDeleteMiss(args, loggedOutput) {
+			slog.DebugContext(
+				ctx,
+				"tart delete skipped absent vm",
+				"err",
+				err,
+				"args",
+				loggedArgs,
+				"output",
+				loggedOutput,
+			)
+		} else {
+			slog.ErrorContext(
+				ctx,
+				"tart command failed",
+				"err",
+				err,
+				"args",
+				loggedArgs,
+				"output",
+				loggedOutput,
+			)
+		}
 
 		return out.Bytes(), fmt.Errorf(
 			"tart %s: %w: %s",
@@ -265,16 +281,30 @@ func execRunnerTee(
 	cmd.Stderr = writer
 	if err := runProcessGroup(ctx, cmd); err != nil {
 		loggedArgs, loggedOutput := tartCommandLogValues(args, out.Bytes())
-		slog.ErrorContext(
-			ctx,
-			"tart command failed",
-			"err",
-			err,
-			"args",
-			loggedArgs,
-			"output",
-			loggedOutput,
-		)
+		if isExpectedDeleteMiss(args, loggedOutput) {
+			slog.DebugContext(
+				ctx,
+				"tart delete skipped absent vm",
+				"err",
+				err,
+				"args",
+				loggedArgs,
+				"output",
+				loggedOutput,
+			)
+		} else {
+			slog.ErrorContext(
+				ctx,
+				"tart command failed",
+				"err",
+				err,
+				"args",
+				loggedArgs,
+				"output",
+				loggedOutput,
+			)
+		}
+
 		tail := string(out.Bytes())
 
 		return out.Bytes(), fmt.Errorf(
@@ -289,6 +319,10 @@ func execRunnerTee(
 	slog.DebugContext(ctx, "tart command output", "args", loggedArgs, "output", loggedOutput)
 
 	return out.Bytes(), nil
+}
+
+func isExpectedDeleteMiss(args []string, output string) bool {
+	return len(args) > 0 && args[0] == "delete" && strings.Contains(output, "does not exist")
 }
 
 func tartCommandLogValues(args []string, output []byte) (string, string) {
@@ -417,9 +451,19 @@ func (t *Tart) ListVMs(ctx context.Context) ([]VM, error) {
 	return vms, nil
 }
 
+// cloneDeadlineForSource selects a longer deadline for remote OCI image pulls
+// than for local APFS copy-on-write VM clones.
+func cloneDeadlineForSource(source string) time.Duration {
+	if strings.ContainsAny(source, "/:") {
+		return remoteCloneDeadline
+	}
+
+	return cloneDeadline
+}
+
 // Clone makes a copy-on-write clone of source under name.
 func (t *Tart) Clone(ctx context.Context, source, name string, insecure bool) error {
-	ctx, cancel := context.WithTimeout(ctx, cloneDeadline)
+	ctx, cancel := context.WithTimeout(ctx, cloneDeadlineForSource(source))
 	defer cancel()
 	args := []string{"clone"}
 	if insecure {
