@@ -40,6 +40,7 @@ const pullRequestCancelTimeout = 60 * time.Second
 type pooler interface {
 	Enqueue(ctx context.Context, job runnerpool.Job) error
 	Ready() bool
+	Snapshot() runnerpool.Snapshot
 	Status(ctx context.Context) (runnerpool.Snapshot, []runnerpool.WorkerView)
 	JobStarted(jobID int64)
 	JobCompleted(jobID int64)
@@ -113,6 +114,8 @@ type webhookPRField struct {
 type capacityResponse struct {
 	Available  bool `json:"available"`
 	HostedFree bool `json:"hosted_free"`
+	Healthy    bool `json:"healthy"`
+	Warming    int  `json:"warming"`
 }
 
 type statusResponse struct {
@@ -736,8 +739,18 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 	// pool is running. The pool warms every VM on cfg.Tart.BaseImage, so a
 	// mappable-but-different tag cannot be served and must route to hosted.
 	tag, ok := liveConfig.cfg.ResolveImage(macos, xcode)
+	snapshot := s.pool.Snapshot()
 	if !ok || tag != liveConfig.cfg.Tart.BaseImage {
-		writeJSON(w, capacityResponse{Available: false, HostedFree: hostedFree})
+		writeJSON(
+			w,
+			capacityResponse{
+				Available:  false,
+				HostedFree: hostedFree,
+				Healthy:    snapshot.Healthy,
+				Warming:    snapshot.Warming,
+			},
+		)
+
 		return
 	}
 
@@ -746,7 +759,15 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 		s.recordRoutedRepo(repo)
 	}
 
-	writeJSON(w, capacityResponse{Available: available, HostedFree: hostedFree})
+	writeJSON(
+		w,
+		capacityResponse{
+			Available:  available,
+			HostedFree: hostedFree,
+			Healthy:    snapshot.Healthy,
+			Warming:    snapshot.Warming,
+		},
+	)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
