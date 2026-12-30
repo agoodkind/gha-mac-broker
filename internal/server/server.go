@@ -147,6 +147,7 @@ type Server struct {
 	casHandler    http.Handler
 	casInitErr    error
 	recentRepos   map[string]time.Time
+	reservations  map[slotReservationKey]time.Time
 	now           clock.Clock
 }
 
@@ -210,6 +211,7 @@ func New(
 		casHandler:    nil,
 		casInitErr:    nil,
 		recentRepos:   make(map[string]time.Time),
+		reservations:  make(map[slotReservationKey]time.Time),
 		now:           clock.System(),
 	}
 
@@ -505,21 +507,8 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	switch payload.Action {
 	case webhookActionQueued:
 		s.dispatchJob(w, r, payload, liveConfig, logger)
-	case webhookActionInProgress:
-		s.pool.JobStarted(job.ID)
-		if hostedload.IsHostedMacOSJob(job.Labels, liveConfig.cfg.Labels) {
-			s.hostedTracker.MarkInProgress(job.ID)
-		}
-
-		w.WriteHeader(http.StatusNoContent)
-	case webhookActionCompleted:
-		s.hostedTracker.MarkCompleted(job.ID)
-		if job.Conclusion == "cancelled" || job.Conclusion == "skipped" {
-			s.pool.CancelRun(job.ID)
-		} else {
-			s.pool.JobCompleted(job.ID)
-		}
-
+	case webhookActionInProgress, webhookActionCompleted:
+		s.handleWorkflowJobProgress(payload, liveConfig)
 		w.WriteHeader(http.StatusNoContent)
 	case webhookActionClosed:
 		// A pull_request close is handled above via the event header and returns
@@ -528,6 +517,26 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (s *Server) handleWorkflowJobProgress(payload webhookPayload, liveConfig serverConfig) {
+	job := payload.WorkflowJob
+	s.releaseReservationIfPoolJob(liveConfig.cfg, payload.Repository.FullName, job)
+	if payload.Action == webhookActionInProgress {
+		s.pool.JobStarted(job.ID)
+		if hostedload.IsHostedMacOSJob(job.Labels, liveConfig.cfg.Labels) {
+			s.hostedTracker.MarkInProgress(job.ID)
+		}
+
+		return
+	}
+
+	s.hostedTracker.MarkCompleted(job.ID)
+	if job.Conclusion == "cancelled" || job.Conclusion == "skipped" {
+		s.pool.CancelRun(job.ID)
+	} else {
+		s.pool.JobCompleted(job.ID)
 	}
 }
 
@@ -716,6 +725,8 @@ func (s *Server) dispatchJob(
 		return
 	}
 
+	s.releaseReservation(repo, payload.WorkflowJob.RunID)
+
 	if added {
 		logger.InfoContext(ctx, "runner pool enqueued job")
 	} else {
@@ -737,9 +748,21 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 	// place. The webhook that actually provisions runners stays HMAC-guarded, and
 	// /status stays bearer-guarded because it exposes worker internals.
 	repo := r.URL.Query().Get("repo")
+	runID := parseRunID(r.URL.Query().Get("run_id"))
 	macos := r.URL.Query().Get("os")
 	xcode := r.URL.Query().Get("xcode")
-	slog.DebugContext(r.Context(), "capacity request", "repo", repo, "os", macos, "xcode", xcode)
+	slog.DebugContext(
+		r.Context(),
+		"capacity request",
+		"repo",
+		repo,
+		"run_id",
+		runID,
+		"os",
+		macos,
+		"xcode",
+		xcode,
+	)
 	liveConfig := s.configSnapshot()
 	// hosted_free reports whether the account is below its GitHub-hosted macOS
 	// concurrency limit, so a consumer can spill to hosted runners even when the
@@ -766,7 +789,13 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	available := s.pool.Ready()
+	available := s.checkAndReserveCapacity(
+		snapshot,
+		s.pool.Ready(),
+		repo,
+		runID,
+		s.hasValidCapacityAuth(r),
+	)
 	if available {
 		s.recordRoutedRepo(repo)
 	}
