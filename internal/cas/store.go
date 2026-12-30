@@ -440,8 +440,8 @@ func (s *Store) StartEvictionLoop(
 // Prune removes stale staging files and evicts least-recently-used entries down
 // to 85% of maxBytes whenever total disk usage exceeds maxBytes.
 //
-// KV entries evict before CAS blobs and objects so action keys never dangle
-// past their referenced outputs.
+// Entries evict in oldest-modTime order across KV and CAS, breaking equal
+// timestamp ties by removing KV entries first.
 //
 // Example:
 //
@@ -557,11 +557,11 @@ func (s *Store) prune(ctx context.Context, maxBytes int64) (PruneResult, error) 
 	sort.Slice(
 		entries,
 		func(i, j int) bool {
-			if entries[i].isKV != entries[j].isKV {
-				return entries[i].isKV
+			if !entries[i].modTime.Equal(entries[j].modTime) {
+				return entries[i].modTime.Before(entries[j].modTime)
 			}
 
-			return entries[i].modTime.Before(entries[j].modTime)
+			return entries[i].isKV && !entries[j].isKV
 		},
 	)
 

@@ -155,7 +155,7 @@ func TestStoreConcurrentAccess(t *testing.T) {
 	}
 }
 
-func TestStorePruneEvictsKVBeforeCASAndCleansStaleTmp(t *testing.T) {
+func TestStorePruneEvictsByLRUAndCleansStaleTmp(t *testing.T) {
 	t.Parallel()
 	store, err := NewStore(t.TempDir())
 	if err != nil {
@@ -182,11 +182,24 @@ func TestStorePruneEvictsKVBeforeCASAndCleansStaleTmp(t *testing.T) {
 		t.Fatalf("PutValue: %v", err)
 	}
 
-	// Age oldBlob so it evicts before newBlob, and create a stale temp file.
+	freshKVKey := []byte("keep-me-fresh")
+	if err := store.PutValue(
+		freshKVKey,
+		&kvproto.Value{Entries: map[string][]byte{"o": newID}},
+	); err != nil {
+		t.Fatalf("PutValue fresh: %v", err)
+	}
+
+	// Age oldBlob and its KV entry so they evict before newBlob and freshKVKey.
 	oldPath, _ := store.shardedPath(store.blobsDir, oldID)
+	oldKVPath, _ := store.shardedPath(store.kvDir, HashKey(kvKey))
 	past := time.Now().Add(-3 * time.Hour)
 	if err := os.Chtimes(oldPath, past, past); err != nil {
 		t.Fatalf("Chtimes: %v", err)
+	}
+
+	if err := os.Chtimes(oldKVPath, past, past); err != nil {
+		t.Fatalf("Chtimes kv: %v", err)
 	}
 
 	staleTmp := filepath.Join(store.tmpDir, "cas-abandoned")
@@ -222,6 +235,10 @@ func TestStorePruneEvictsKVBeforeCASAndCleansStaleTmp(t *testing.T) {
 
 	if _, found, _ := store.LoadBlob(newID); !found {
 		t.Fatal("expected newest blob to remain")
+	}
+
+	if _, found, _ := store.GetValue(freshKVKey); !found {
+		t.Fatal("expected fresh KV entry to survive eviction of older blobs")
 	}
 }
 
