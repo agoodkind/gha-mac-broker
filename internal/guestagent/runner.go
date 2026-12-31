@@ -66,6 +66,7 @@ var brewLockContentionPattern = regexp.MustCompile(
 // JobRequest carries the RunJob fields the spec builder needs to assemble a
 // runner ExecSpec and run its per-slot setup.
 type JobRequest struct {
+	timing      *startupTimer
 	ExecutionID string
 	Slot        uint32
 	Meta        guestexec.JobMeta
@@ -148,8 +149,8 @@ func (e *runnerExecutor) Build(ctx context.Context, request JobRequest) (guestex
 		slog.ErrorContext(ctx, "guest runner base home is empty", "err", err)
 		return guestexec.ExecSpec{}, err
 	}
-	e.ensureHomebrewRefreshed(ctx)
-	if err := e.ensureSlotProvisioned(ctx, request.Slot); err != nil {
+	e.ensureHomebrewRefreshed(ctx, request.timing)
+	if err := e.ensureSlotProvisioned(ctx, request.Slot, request.timing); err != nil {
 		return guestexec.ExecSpec{}, err
 	}
 	if !e.singleSlot() {
@@ -171,6 +172,7 @@ func (e *runnerExecutor) Build(ctx context.Context, request JobRequest) (guestex
 				err,
 			)
 		}
+		request.timing.mark("keychain")
 	}
 	runnerHome := e.runnerHome(request.Slot)
 	runnerEnv := e.runnerEnv(request.Slot, request.Env)
@@ -296,14 +298,19 @@ func (e *runnerExecutor) runnerEnv(slot uint32, callerEnv map[string]string) map
 
 // ensureSlotProvisioned provisions a slot once and records it only after a
 // successful setup, so a failed first attempt retries on the next build.
-func (e *runnerExecutor) ensureSlotProvisioned(ctx context.Context, slot uint32) error {
+func (e *runnerExecutor) ensureSlotProvisioned(
+	ctx context.Context,
+	slot uint32,
+	timing *startupTimer,
+) error {
 	e.provisionedSlotsMu.Lock()
 	provisioned := e.provisionedSlots[slot]
 	e.provisionedSlotsMu.Unlock()
+	timing.mark("slot_lookup")
 	if provisioned {
 		return nil
 	}
-	if err := e.provisionSlot(ctx, slot); err != nil {
+	if err := e.provisionSlot(ctx, slot, timing); err != nil {
 		return err
 	}
 	e.provisionedSlotsMu.Lock()
@@ -317,7 +324,7 @@ func (e *runnerExecutor) ensureSlotProvisioned(ctx context.Context, slot uint32)
 
 // provisionSlot rebuilds the broker-owned runner and tmp directories, then
 // creates the cache-seeded HOME only when it does not already exist.
-func (e *runnerExecutor) provisionSlot(ctx context.Context, slot uint32) error {
+func (e *runnerExecutor) provisionSlot(ctx context.Context, slot uint32, timing *startupTimer) error {
 	runnerHome := e.runnerHome(slot)
 	tmpDir := e.tmpDir(slot)
 
@@ -327,6 +334,7 @@ func (e *runnerExecutor) provisionSlot(ctx context.Context, slot uint32) error {
 	if err := e.removeDir(ctx, "tmp dir", tmpDir); err != nil {
 		return err
 	}
+	timing.mark("directory_cleanup")
 	goldenRunner := filepath.Join(e.baseHome, goldenRunnerDir)
 	if err := e.runTool(
 		ctx,
@@ -337,9 +345,11 @@ func (e *runnerExecutor) provisionSlot(ctx context.Context, slot uint32) error {
 	); err != nil {
 		return err
 	}
+	timing.mark("runner_copy")
 	if err := e.makeDir(ctx, "tmp dir", tmpDir); err != nil {
 		return err
 	}
+	timing.mark("temp_directory")
 	// A single slot uses the warm real HOME and its login keychain, so creating
 	// an unused slot HOME would waste work and could perturb keychain state.
 	if e.singleSlot() {
@@ -354,6 +364,7 @@ func (e *runnerExecutor) provisionSlot(ctx context.Context, slot uint32) error {
 		if err := e.seedSlotHome(ctx, slotHome); err != nil {
 			return err
 		}
+		timing.mark("home_seed")
 	}
 	// The slot keychain is set up per job in Build, not here, so a long-lived
 	// slot re-establishes its default keychain, search list, and unlock on every
@@ -567,15 +578,18 @@ func (e *runnerExecutor) makeDir(ctx context.Context, label string, path string)
 // ensureHomebrewRefreshed refreshes the Homebrew index once per boot. It clears
 // a stale marker once, then no-ops when a real marker is present so brew does
 // not run on every job, and refreshes when the marker is absent.
-func (e *runnerExecutor) ensureHomebrewRefreshed(ctx context.Context) {
+func (e *runnerExecutor) ensureHomebrewRefreshed(ctx context.Context, timing *startupTimer) {
 	e.clearStaleMarker()
 	if e.markerPresent() {
+		timing.mark("brew_cached")
 		return
 	}
 	if !e.lookBrew() {
+		timing.mark("brew_unavailable")
 		return
 	}
-	e.refreshHomebrewIndex(ctx)
+	timing.mark("brew_check")
+	e.refreshHomebrewIndex(ctx, timing)
 }
 
 // clearStaleMarker removes a stale marker or pre-planted symlink once per boot,
@@ -624,13 +638,16 @@ func (e *runnerExecutor) markerPresent() bool {
 // writing the marker only after a successful update. A non-lock failure gives up
 // quietly and a persistent lock exhausts the attempts, both leaving no marker so
 // a later job refreshes itself.
-func (e *runnerExecutor) refreshHomebrewIndex(ctx context.Context) {
+func (e *runnerExecutor) refreshHomebrewIndex(ctx context.Context, timing *startupTimer) {
 	for attempt := 1; attempt <= brewRefreshMaxAttempts; attempt++ {
 		output, err := e.runCommand(ctx, "brew", []string{"update", "--quiet"}, nil)
 		if err == nil {
+			timing.mark("brew_update")
 			e.writeBootRefreshMarker(ctx)
+			timing.mark("brew_marker")
 			return
 		}
+		timing.mark("brew_update_failed")
 		if !brewLockContentionPattern.MatchString(output) {
 			return
 		}
@@ -638,6 +655,7 @@ func (e *runnerExecutor) refreshHomebrewIndex(ctx context.Context) {
 			return
 		}
 		e.sleep(ctx)
+		timing.mark("brew_retry_wait")
 	}
 }
 

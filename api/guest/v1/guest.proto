@@ -55,6 +55,9 @@ message RunJobResponse {
   }
 
   Outcome outcome = 1;
+  // A fresh launch reports non-overlapping guest phases in microseconds.
+  // Older agents and duplicate requests omit these measurements.
+  map<string, int64> startup_us = 2;
 }
 
 message JobStatusRequest {

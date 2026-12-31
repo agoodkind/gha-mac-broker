@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"goodkind.io/gha-mac-broker/internal/clock"
 	"goodkind.io/gha-mac-broker/internal/config"
 	"goodkind.io/gha-mac-broker/internal/fastpull"
 	"goodkind.io/gha-mac-broker/internal/ghapp"
@@ -276,7 +277,9 @@ func (b *Binder) RunJob(
 		return err
 	}
 
+	jitStart := clock.System().Now()
 	jit, err := b.generateJIT(ctx, owner, repoName, runnerName)
+	jitDuration := time.Since(jitStart)
 	if err != nil {
 		return err
 	}
@@ -308,7 +311,9 @@ func (b *Binder) RunJob(
 		"execution",
 		execID,
 	)
+	dispatchStart := clock.System().Now()
 	response, err := client.RunJob(ctx, request)
+	dispatchDuration := time.Since(dispatchStart)
 	if err != nil {
 		slog.ErrorContext(
 			ctx,
@@ -326,6 +331,7 @@ func (b *Binder) RunJob(
 		return fmt.Errorf("broker: dispatch job on %s: %w", vm.Name, err)
 	}
 
+	logRunnerStartup(ctx, request, response, jitDuration, dispatchDuration)
 	switch response.GetOutcome() {
 	case guestproto.RunJobResponse_ACCEPTED,
 		guestproto.RunJobResponse_ALREADY_RUNNING,
