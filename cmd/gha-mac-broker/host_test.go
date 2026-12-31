@@ -42,6 +42,8 @@ func (p *stubPool) Status(_ context.Context) (runnerpool.Snapshot, []runnerpool.
 
 func (*stubPool) JobStarted(int64) {}
 
+func (*stubPool) PrepareRunner(string, int64, time.Time) {}
+
 func (*stubPool) JobCompleted(int64) {}
 
 func (p *stubPool) CancelRun(jobID int64) { p.cancelled = append(p.cancelled, jobID) }

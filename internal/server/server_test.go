@@ -35,6 +35,13 @@ type testPool struct {
 	cancelled  []int64
 	snapshot   runnerpool.Snapshot
 	workers    []runnerpool.WorkerView
+	prepare    func(string, int64, time.Time)
+}
+
+func (p *testPool) PrepareRunner(repo string, runID int64, expires time.Time) {
+	if p.prepare != nil {
+		p.prepare(repo, runID, expires)
+	}
 }
 
 type blockingWebhookBody struct {

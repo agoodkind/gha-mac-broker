@@ -207,6 +207,10 @@ func newBlockingRunner(buffer int) *fakeRunner {
 	return runner
 }
 
+func (*fakeRunner) PrepareRunner(string, int64, time.Time) {}
+
+func (*fakeRunner) CloseRegistrations() {}
+
 func (r *fakeRunner) run(ctx context.Context, call runCall) error {
 	r.mu.Lock()
 	r.calls = append(r.calls, call)

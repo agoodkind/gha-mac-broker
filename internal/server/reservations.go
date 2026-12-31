@@ -89,7 +89,12 @@ func (s *Server) checkAndReserveCapacity(
 	s.pruneExpiredReservationsLocked(now)
 
 	if canReserve {
-		return s.reserveCapacityLocked(key, idleNet, now)
+		available := s.reserveCapacityLocked(key, idleNet, now)
+		if available {
+			s.pool.PrepareRunner(repo, runID, s.reservations[key])
+		}
+
+		return available
 	}
 
 	return idleNet > len(s.reservations)

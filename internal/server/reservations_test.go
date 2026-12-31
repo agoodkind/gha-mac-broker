@@ -101,6 +101,41 @@ func TestCapacityReservesIdleSlotsAndBlocksOversubscription(t *testing.T) {
 	}
 }
 
+func TestOnlyGrantedAuthenticatedReservationsPrepareRunners(t *testing.T) {
+	pool := &testPool{ready: true, snapshot: runnerpool.Snapshot{Idle: 1, Ready: true}}
+	var calls []slotReservationKey
+	pool.prepare = func(repo string, runID int64, expires time.Time) {
+		calls = append(calls, slotReservationKey{repo: repo, runID: runID})
+		if !expires.Equal(time.Unix(0, 0).Add(slotReservationTTL)) {
+			t.Errorf("unexpected deadline %v", expires)
+		}
+	}
+	srv := New(
+		testSecret,
+		newTestConfig(),
+		testCapacityToken,
+		nil,
+		pool,
+		hostedload.NewTracker(),
+		nil,
+	)
+	srv.now = &fakeClock{now: time.Unix(0, 0)}
+	const target = "/capacity?repo=owner/repo&run_id=42"
+	capacityRequestWithToken(t, srv, target, "")
+	capacityRequestWithToken(t, srv, target, "invalid")
+	capacityRequest(t, srv, "/capacity?repo=owner/repo")
+	capacityRequest(t, srv, "/capacity?run_id=42")
+	if len(calls) != 0 {
+		t.Fatalf("unexpected preparations %v", calls)
+	}
+
+	capacityRequest(t, srv, target)
+	capacityRequest(t, srv, "/capacity?repo=owner/other&run_id=43")
+	if len(calls) != 1 || calls[0] != (slotReservationKey{repo: "owner/repo", runID: 42}) {
+		t.Fatalf("unexpected preparations %v", calls)
+	}
+}
+
 func TestCapacityReservationReleasedOnMatchingQueuedWebhookOnly(t *testing.T) {
 	pool := &testPool{
 		ready: true,

@@ -760,6 +760,27 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func newRunJobTestGitHubClient(t *testing.T) *ghapp.Client {
 	t.Helper()
+
+	return runnerTestClient(
+		t,
+		func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost ||
+				r.URL.Path != "/repos/owner/repo/actions/runners/generate-jitconfig" {
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				http.Error(w, "unexpected", http.StatusNotFound)
+
+				return
+			}
+
+			_, _ = w.Write(
+				[]byte(`{"encoded_jit_config":"encoded-jit","runner":{"id":7,"name":"runner-1"}}`),
+			)
+		},
+	)
+}
+
+func runnerTestClient(t *testing.T, runners http.HandlerFunc) *ghapp.Client {
+	t.Helper()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/owner/repo/installation":
@@ -768,14 +789,8 @@ func newRunJobTestGitHubClient(t *testing.T) *ghapp.Client {
 		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/999/access_tokens":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"token":"ghs_installationtoken"}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/repos/owner/repo/actions/runners/generate-jitconfig":
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(
-				[]byte(`{"encoded_jit_config":"encoded-jit","runner":{"id":7,"name":"runner-1"}}`),
-			)
 		default:
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-			http.Error(w, "unexpected", http.StatusNotFound)
+			runners(w, r)
 		}
 	})
 	httpClient := &http.Client{

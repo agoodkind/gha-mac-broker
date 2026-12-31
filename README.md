@@ -184,14 +184,13 @@ Runner pool details live in [docs/runnerpool/overview.md](docs/runnerpool/overvi
 from the golden and reuses it across many jobs. The webhook is the demand signal:
 a `workflow_job.queued` delivery carrying a pool label is
 enqueued (`internal/server/server.go`), and an idle worker pulls the next job,
-mints a repo-scoped JIT config for that job's repo, and runs it on its VM over the
+uses a prepared or newly issued registration for that repository, and runs it on its VM over the
 tart-exec vsock channel (`internal/runnerpool/pool.go`, `internal/broker/bind.go`).
 The VM is not torn down between jobs, so `runner_count` VMs run `runner_count` jobs
 at once and a fan-out drains across them in waves. Each job is a fresh JIT
 registration to its own repository, so one generic VM serves any installed repo.
 
-`GET /capacity` reports `runnerpool.Ready()`: true only when a worker slot is
-genuinely idle for the next job (`idle > queued`), so a consumer's `plan-runners`
+`GET /capacity` accounts for queued jobs and [reservations](docs/runnerpool/overview.md#capacity-and-control), so a consumer's `plan-runners`
 step routes to the pool only when it can serve immediately and falls back to
 GitHub-hosted `macos-26` when the pool is full or down. The pool never reports the
 optimistic bet that a busy slot will free soon, so a routed job never strands. That failover, plus a stranded-run backstop, lives in the

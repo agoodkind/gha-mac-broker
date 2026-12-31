@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	"goodkind.io/gha-mac-broker/internal/broker"
 )
@@ -43,6 +44,18 @@ func recoverGoroutine(ctx context.Context, label string) {
 	if recovered := recover(); recovered != nil {
 		slog.ErrorContext(ctx, label+" panic recovered", "err", fmt.Errorf("panic: %v", recovered))
 	}
+}
+
+// PrepareRunner schedules a registration before GitHub queues a job.
+//
+// Reservations identify the repository and workflow run. A slot claims
+// the registration only when it receives a matching job.
+//
+// Example:
+//
+//	owner/repo, run 42, expires at 12:01 UTC
+func (p *Pool) PrepareRunner(repo string, runID int64, expires time.Time) {
+	p.runner.PrepareRunner(repo, runID, expires)
 }
 
 func runnerNameForSlot(vmName string, slotIndex int, slotCount int) string {

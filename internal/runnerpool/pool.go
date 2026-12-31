@@ -42,6 +42,8 @@ type Warmer interface {
 // Runner executes one JIT job on a warm VM and, for an adopted execution,
 // resumes draining it from a cursor. *broker.Binder satisfies this interface.
 type Runner interface {
+	PrepareRunner(repo string, runID int64, expires time.Time)
+	CloseRegistrations()
 	RunJob(
 		ctx context.Context,
 		vm *broker.WarmVM,
@@ -746,6 +748,10 @@ func (p *Pool) Shutdown(ctx context.Context) {
 			}
 		}()
 		p.wg.Wait()
+		if p.runner != nil {
+			p.runner.CloseRegistrations()
+		}
+
 		close(done)
 	}()
 	select {

@@ -16,6 +16,7 @@ func logRunnerStartup(
 	response *guestproto.RunJobResponse,
 	jit time.Duration,
 	dispatch time.Duration,
+	prepared bool,
 ) {
 	logger := slog.With(
 		"execution",
@@ -28,6 +29,8 @@ func logRunnerStartup(
 		request.GetMeta().GetRunnerName(),
 		"outcome",
 		response.GetOutcome().String(),
+		"jit_prepared",
+		prepared,
 		"jit_us",
 		jit.Microseconds(),
 		"dispatch_us",
