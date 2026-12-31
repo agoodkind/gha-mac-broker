@@ -450,8 +450,11 @@ func (x *JobMeta) GetRunnerName() string {
 }
 
 type RunJobResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Outcome       RunJobResponse_Outcome `protobuf:"varint,1,opt,name=outcome,proto3,enum=gha.guest.v1.RunJobResponse_Outcome" json:"outcome,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Outcome RunJobResponse_Outcome `protobuf:"varint,1,opt,name=outcome,proto3,enum=gha.guest.v1.RunJobResponse_Outcome" json:"outcome,omitempty"`
+	// A fresh launch reports non-overlapping guest phases in microseconds.
+	// Older agents and duplicate requests omit these measurements.
+	StartupUs     map[string]int64 `protobuf:"bytes,2,rep,name=startup_us,json=startupUs,proto3" json:"startup_us,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -491,6 +494,13 @@ func (x *RunJobResponse) GetOutcome() RunJobResponse_Outcome {
 		return x.Outcome
 	}
 	return RunJobResponse_OUTCOME_UNSPECIFIED
+}
+
+func (x *RunJobResponse) GetStartupUs() map[string]int64 {
+	if x != nil {
+		return x.StartupUs
+	}
+	return nil
 }
 
 type JobStatusRequest struct {
@@ -1224,9 +1234,14 @@ const file_guest_v1_guest_proto_rawDesc = "" +
 	"\x06job_id\x18\x02 \x01(\x03R\x05jobId\x12\x15\n" +
 	"\x06run_id\x18\x03 \x01(\x03R\x05runId\x12\x1f\n" +
 	"\vrunner_name\x18\x04 \x01(\tR\n" +
-	"runnerName\"\xbc\x01\n" +
+	"runnerName\"\xc6\x02\n" +
 	"\x0eRunJobResponse\x12>\n" +
-	"\aoutcome\x18\x01 \x01(\x0e2$.gha.guest.v1.RunJobResponse.OutcomeR\aoutcome\"j\n" +
+	"\aoutcome\x18\x01 \x01(\x0e2$.gha.guest.v1.RunJobResponse.OutcomeR\aoutcome\x12J\n" +
+	"\n" +
+	"startup_us\x18\x02 \x03(\v2+.gha.guest.v1.RunJobResponse.StartupUsEntryR\tstartupUs\x1a<\n" +
+	"\x0eStartupUsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"j\n" +
 	"\aOutcome\x12\x17\n" +
 	"\x13OUTCOME_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bACCEPTED\x10\x01\x12\x13\n" +
@@ -1300,7 +1315,7 @@ func file_guest_v1_guest_proto_rawDescGZIP() []byte {
 }
 
 var file_guest_v1_guest_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_guest_v1_guest_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_guest_v1_guest_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_guest_v1_guest_proto_goTypes = []any{
 	(RunJobResponse_Outcome)(0), // 0: gha.guest.v1.RunJobResponse.Outcome
 	(LogChunk_Stream)(0),        // 1: gha.guest.v1.LogChunk.Stream
@@ -1324,36 +1339,38 @@ var file_guest_v1_guest_proto_goTypes = []any{
 	(*CancelJobRequest)(nil),    // 19: gha.guest.v1.CancelJobRequest
 	(*CancelJobResponse)(nil),   // 20: gha.guest.v1.CancelJobResponse
 	nil,                         // 21: gha.guest.v1.RunJobRequest.EnvEntry
+	nil,                         // 22: gha.guest.v1.RunJobResponse.StartupUsEntry
 }
 var file_guest_v1_guest_proto_depIdxs = []int32{
 	4,  // 0: gha.guest.v1.HelloResponse.slots:type_name -> gha.guest.v1.SlotInfo
 	21, // 1: gha.guest.v1.RunJobRequest.env:type_name -> gha.guest.v1.RunJobRequest.EnvEntry
 	6,  // 2: gha.guest.v1.RunJobRequest.meta:type_name -> gha.guest.v1.JobMeta
 	0,  // 3: gha.guest.v1.RunJobResponse.outcome:type_name -> gha.guest.v1.RunJobResponse.Outcome
-	10, // 4: gha.guest.v1.JobStatusEvent.phase:type_name -> gha.guest.v1.PhaseChange
-	11, // 5: gha.guest.v1.JobStatusEvent.log:type_name -> gha.guest.v1.LogChunk
-	12, // 6: gha.guest.v1.JobStatusEvent.heartbeat:type_name -> gha.guest.v1.Heartbeat
-	13, // 7: gha.guest.v1.JobStatusEvent.result:type_name -> gha.guest.v1.TerminalResult
-	1,  // 8: gha.guest.v1.LogChunk.stream:type_name -> gha.guest.v1.LogChunk.Stream
-	16, // 9: gha.guest.v1.ReattachResponse.executions:type_name -> gha.guest.v1.ExecutionState
-	6,  // 10: gha.guest.v1.ExecutionState.meta:type_name -> gha.guest.v1.JobMeta
-	2,  // 11: gha.guest.v1.GuestAgentService.Hello:input_type -> gha.guest.v1.HelloRequest
-	5,  // 12: gha.guest.v1.GuestAgentService.RunJob:input_type -> gha.guest.v1.RunJobRequest
-	8,  // 13: gha.guest.v1.GuestAgentService.JobStatus:input_type -> gha.guest.v1.JobStatusRequest
-	14, // 14: gha.guest.v1.GuestAgentService.Reattach:input_type -> gha.guest.v1.ReattachRequest
-	17, // 15: gha.guest.v1.GuestAgentService.Drain:input_type -> gha.guest.v1.DrainRequest
-	19, // 16: gha.guest.v1.GuestAgentService.CancelJob:input_type -> gha.guest.v1.CancelJobRequest
-	3,  // 17: gha.guest.v1.GuestAgentService.Hello:output_type -> gha.guest.v1.HelloResponse
-	7,  // 18: gha.guest.v1.GuestAgentService.RunJob:output_type -> gha.guest.v1.RunJobResponse
-	9,  // 19: gha.guest.v1.GuestAgentService.JobStatus:output_type -> gha.guest.v1.JobStatusEvent
-	15, // 20: gha.guest.v1.GuestAgentService.Reattach:output_type -> gha.guest.v1.ReattachResponse
-	18, // 21: gha.guest.v1.GuestAgentService.Drain:output_type -> gha.guest.v1.DrainResponse
-	20, // 22: gha.guest.v1.GuestAgentService.CancelJob:output_type -> gha.guest.v1.CancelJobResponse
-	17, // [17:23] is the sub-list for method output_type
-	11, // [11:17] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	22, // 4: gha.guest.v1.RunJobResponse.startup_us:type_name -> gha.guest.v1.RunJobResponse.StartupUsEntry
+	10, // 5: gha.guest.v1.JobStatusEvent.phase:type_name -> gha.guest.v1.PhaseChange
+	11, // 6: gha.guest.v1.JobStatusEvent.log:type_name -> gha.guest.v1.LogChunk
+	12, // 7: gha.guest.v1.JobStatusEvent.heartbeat:type_name -> gha.guest.v1.Heartbeat
+	13, // 8: gha.guest.v1.JobStatusEvent.result:type_name -> gha.guest.v1.TerminalResult
+	1,  // 9: gha.guest.v1.LogChunk.stream:type_name -> gha.guest.v1.LogChunk.Stream
+	16, // 10: gha.guest.v1.ReattachResponse.executions:type_name -> gha.guest.v1.ExecutionState
+	6,  // 11: gha.guest.v1.ExecutionState.meta:type_name -> gha.guest.v1.JobMeta
+	2,  // 12: gha.guest.v1.GuestAgentService.Hello:input_type -> gha.guest.v1.HelloRequest
+	5,  // 13: gha.guest.v1.GuestAgentService.RunJob:input_type -> gha.guest.v1.RunJobRequest
+	8,  // 14: gha.guest.v1.GuestAgentService.JobStatus:input_type -> gha.guest.v1.JobStatusRequest
+	14, // 15: gha.guest.v1.GuestAgentService.Reattach:input_type -> gha.guest.v1.ReattachRequest
+	17, // 16: gha.guest.v1.GuestAgentService.Drain:input_type -> gha.guest.v1.DrainRequest
+	19, // 17: gha.guest.v1.GuestAgentService.CancelJob:input_type -> gha.guest.v1.CancelJobRequest
+	3,  // 18: gha.guest.v1.GuestAgentService.Hello:output_type -> gha.guest.v1.HelloResponse
+	7,  // 19: gha.guest.v1.GuestAgentService.RunJob:output_type -> gha.guest.v1.RunJobResponse
+	9,  // 20: gha.guest.v1.GuestAgentService.JobStatus:output_type -> gha.guest.v1.JobStatusEvent
+	15, // 21: gha.guest.v1.GuestAgentService.Reattach:output_type -> gha.guest.v1.ReattachResponse
+	18, // 22: gha.guest.v1.GuestAgentService.Drain:output_type -> gha.guest.v1.DrainResponse
+	20, // 23: gha.guest.v1.GuestAgentService.CancelJob:output_type -> gha.guest.v1.CancelJobResponse
+	18, // [18:24] is the sub-list for method output_type
+	12, // [12:18] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_guest_v1_guest_proto_init() }
@@ -1373,7 +1390,7 @@ func file_guest_v1_guest_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_guest_v1_guest_proto_rawDesc), len(file_guest_v1_guest_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   20,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

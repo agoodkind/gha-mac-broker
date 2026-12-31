@@ -555,8 +555,8 @@ func TestBrewRefreshRunsOnceThenNoOpsWhenMarkerPresent(t *testing.T) {
 	executor, stub := newTestExecutor(t, baseHome, 1)
 	executor.lookBrew = func() bool { return true }
 
-	executor.ensureHomebrewRefreshed(context.Background())
-	executor.ensureHomebrewRefreshed(context.Background())
+	executor.ensureHomebrewRefreshed(context.Background(), nil)
+	executor.ensureHomebrewRefreshed(context.Background(), nil)
 
 	if got := stub.count("brew"); got != 1 {
 		t.Fatalf("brew invocations = %d, want 1 (marker guards the second call)", got)
@@ -586,7 +586,7 @@ func TestBrewRefreshRetriesOnLockContention(t *testing.T) {
 		return "", nil
 	}
 
-	executor.ensureHomebrewRefreshed(context.Background())
+	executor.ensureHomebrewRefreshed(context.Background(), nil)
 
 	if got := stub.count("brew"); got != 2 {
 		t.Fatalf("brew invocations = %d, want 2 (one retry after lock contention)", got)
@@ -610,7 +610,7 @@ func TestBrewRefreshGivesUpAndWritesNoMarkerOnNonLockFailure(t *testing.T) {
 		return "", nil
 	}
 
-	executor.ensureHomebrewRefreshed(context.Background())
+	executor.ensureHomebrewRefreshed(context.Background(), nil)
 
 	if got := stub.count("brew"); got != 1 {
 		t.Fatalf("brew invocations = %d, want 1 (non-lock failure gives up)", got)
@@ -633,7 +633,7 @@ func TestBrewRefreshWriteRefusesSymlinkMarker(t *testing.T) {
 
 	// clearStaleMarker removes the planted symlink first, so the refresh proceeds
 	// and writes a real file rather than following the link.
-	executor.ensureHomebrewRefreshed(context.Background())
+	executor.ensureHomebrewRefreshed(context.Background(), nil)
 
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("victim stat err = %v, want the write never redirected through the symlink", err)
@@ -757,7 +757,7 @@ func TestBrewRefreshSkippedWhenBrewMissing(t *testing.T) {
 	executor, stub := newTestExecutor(t, baseHome, 1)
 	executor.lookBrew = func() bool { return false }
 
-	executor.ensureHomebrewRefreshed(context.Background())
+	executor.ensureHomebrewRefreshed(context.Background(), nil)
 
 	if got := stub.count("brew"); got != 0 {
 		t.Fatalf("brew invocations = %d, want 0 when brew is absent", got)

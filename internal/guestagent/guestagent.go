@@ -6,9 +6,11 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
+	"goodkind.io/gha-mac-broker/internal/clock"
 	"goodkind.io/gha-mac-broker/internal/guestexec"
 	"goodkind.io/gha-mac-broker/internal/guestproto"
 	"goodkind.io/gha-mac-broker/internal/guestproto/guestprotoconnect"
@@ -50,6 +52,7 @@ type Options struct {
 
 // Handler implements GuestAgentService over a guest execution registry.
 type Handler struct {
+	now               func() time.Time
 	registry          *guestexec.Registry
 	slotCount         uint32
 	bootID            string
@@ -94,6 +97,7 @@ func New(registry *guestexec.Registry, options Options) *Handler {
 		specBuilder = newRunnerExecutor(slotCount)
 	}
 	return &Handler{
+		now:               clock.System().Now,
 		registry:          registry,
 		slotCount:         slotCount,
 		bootID:            bootID,
@@ -157,7 +161,14 @@ func (handler *Handler) RunJob(
 	ctx context.Context,
 	request *guestproto.RunJobRequest,
 ) (*guestproto.RunJobResponse, error) {
+	timing := &startupTimer{
+		now:     handler.now,
+		start:   handler.now(),
+		elapsed: 0,
+		phases:  make(map[string]int64),
+	}
 	jobRequest := JobRequest{
+		timing:      timing,
 		ExecutionID: request.GetExecutionId(),
 		Slot:        request.GetSlot(),
 		Meta:        protoMetaToExec(request.GetMeta()),
@@ -184,18 +195,24 @@ func (handler *Handler) RunJob(
 		return nil, mapRegistryError(admitErr)
 	}
 	if admission != guestexec.OutcomeAccepted {
-		response := &guestproto.RunJobResponse{Outcome: outcomeToProto(admission)}
+		response := &guestproto.RunJobResponse{Outcome: outcomeToProto(admission), StartupUs: nil}
 		return response, nil
 	}
+	timing.mark("admission")
 	spec, err := handler.specBuilder.Build(ctx, jobRequest)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
 	}
+	timing.mark("build_spec")
 	outcome, err := handler.startExecution(spec)
 	if err != nil {
 		return nil, mapRegistryError(err)
 	}
-	response := &guestproto.RunJobResponse{Outcome: outcomeToProto(outcome)}
+	timing.mark("launch")
+	response := &guestproto.RunJobResponse{
+		Outcome:   outcomeToProto(outcome),
+		StartupUs: timing.phases,
+	}
 	return response, nil
 }
 
