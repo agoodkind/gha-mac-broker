@@ -6,9 +6,9 @@ The broker keeps a small set of macOS virtual machines warm and hands each incom
 
 The pool keeps `runner_count` Tart virtual machines booted from the golden image. Each machine exposes `jobs_per_vm` runner slots, so the total warm capacity is the number of machines multiplied by the slot count. A queued workflow job waits in the broker queue until an idle slot is available.
 
-Binding a job mints a repository-scoped just-in-time runner config and runs the runner over the Tart vsock channel. The broker uses `tart exec` to run `run.sh` inside the warm guest, so the VM needs no IP address and no SSH server. Each job gets a fresh GitHub runner registration even when the VM itself stays warm for the next job.
+During warmup, the guest agent attempts a Homebrew update once per boot and prepares a runner directory for each slot. A failed update leaves Homebrew's refresh marker absent. If a runner copy fails, the VM cannot report ready.
 
-Each warm VM is a `tart run` child process of the `gha-mac-broker serve` process. A broker restart therefore tears down running VMs. A deploy that must avoid killing jobs waits until no `tart exec ... run.sh` job is active before it restarts the service.
+The broker requests a fresh GitHub registration for each job. The guest agent launches a runner with that registration. Restarting the broker lets it reconnect to running VMs.
 
 ## Capacity and Control
 
@@ -26,7 +26,7 @@ Changing `runner_count` or the base image requires a service restart. The reload
 
 When one machine serves more than one job at once, the jobs share the same computer and the same user account, so without care they would fight over the same caches and working directories under the home folder. To prevent that, each slot has its own fixed home directory, and every job in a slot runs entirely inside it. Two slots on one machine never read or write the same files, so concurrent jobs cannot corrupt or delete what another is using.
 
-A slot's home starts warm rather than empty. The broker provisions a slot on its first job, cloning the caches that make a build fast, its downloaded dependencies, installed tools, and build intermediates, from a shared warm snapshot, then reuses that home for later jobs in the slot. The build toolchain is the one thing left out of that copy, because CI restores it into each job on its own; sharing it through the snapshot as well would let two slots collide on the same directory.
+During warmup, the guest agent seeds each new slot home with existing caches for dependencies, installed tools, and build intermediates. Later jobs reuse those files. CI restores the build toolchain separately for each job.
 
 A machine configured to serve a single job runs in the machine's real home folder instead of a per-slot home, because that is where code signing resolves its identity. See [Signing on the pool](signing.md).
 

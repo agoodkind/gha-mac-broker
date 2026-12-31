@@ -2,12 +2,16 @@ package guestagent
 
 import "time"
 
-// Each RunJob call owns a timer. Repeated phases accumulate across retries.
+// Warmup and each job use independent timers. Repeated phases accumulate.
 type startupTimer struct {
 	now     func() time.Time
 	start   time.Time
 	elapsed int64
 	phases  map[string]int64
+}
+
+func newStartupTimer(now func() time.Time) *startupTimer {
+	return &startupTimer{now: now, start: now(), elapsed: 0, phases: make(map[string]int64)}
 }
 
 func (timer *startupTimer) mark(phase string) {

@@ -2,6 +2,7 @@ package guestagent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -35,6 +36,7 @@ const (
 	brewRefreshMaxAttempts = 3
 	// brewRefreshRetryDelay is the pause between lock-contention retries.
 	brewRefreshRetryDelay = 5 * time.Second
+	brewWarmupTimeout     = 45 * time.Second
 	// slotDirPerm is the private mode for per-slot runner, tmp, and cache dirs.
 	slotDirPerm = 0o700
 	// markerFilePerm is the mode for the brew boot-refresh marker file.
@@ -107,12 +109,14 @@ type runnerExecutor struct {
 	// the context is cancelled.
 	sleep func(ctx context.Context)
 
-	clearMarkerOnce    sync.Once
-	provisionedSlotsMu sync.Mutex
-	provisionedSlots   map[uint32]bool
+	clearMarkerOnce sync.Once
 }
 
-var _ SpecBuilder = (*runnerExecutor)(nil)
+var (
+	_              SpecBuilder = (*runnerExecutor)(nil)
+	errInvalidSlot             = errors.New("guestagent: slot outside configured range")
+	errMissingHome             = errors.New("guestagent: base home is empty")
+)
 
 // newRunnerExecutor returns the production spec builder. It resolves the guest
 // user's real HOME as the base for per-slot directories and wires the system
@@ -125,14 +129,13 @@ func newRunnerExecutor(slotCount uint32) *runnerExecutor {
 		}
 	}
 	return &runnerExecutor{
-		baseHome:         baseHome,
-		slotCount:        slotCount,
-		markerPath:       brewBootRefreshMarker,
-		runCommand:       runSystemCommand,
-		lookBrew:         brewOnPath,
-		sleep:            sleepWithContext,
-		clearMarkerOnce:  sync.Once{},
-		provisionedSlots: make(map[uint32]bool),
+		baseHome:        baseHome,
+		slotCount:       slotCount,
+		markerPath:      brewBootRefreshMarker,
+		runCommand:      runSystemCommand,
+		lookBrew:        brewOnPath,
+		sleep:           sleepWithContext,
+		clearMarkerOnce: sync.Once{},
 	}
 }
 
@@ -140,19 +143,12 @@ func (e *runnerExecutor) singleSlot() bool {
 	return e.slotCount <= 1
 }
 
-// Build refreshes Homebrew, provisions the slot on first use, and returns the
-// ExecSpec that launches the slot's runner in the Aqua login session. The
-// environment carries the selected HOME, per-slot TMPDIR, and git isolation.
+// Build prepares a launch for a slot that warmup already provisioned.
 func (e *runnerExecutor) Build(ctx context.Context, request JobRequest) (guestexec.ExecSpec, error) {
-	if e.baseHome == "" {
-		err := fmt.Errorf("guestagent: base home is empty")
-		slog.ErrorContext(ctx, "guest runner base home is empty", "err", err)
-		return guestexec.ExecSpec{}, err
+	if request.Slot >= e.slotCount {
+		return guestexec.ExecSpec{}, fmt.Errorf("%w: %d", errInvalidSlot, request.Slot)
 	}
-	e.ensureHomebrewRefreshed(ctx, request.timing)
-	if err := e.ensureSlotProvisioned(ctx, request.Slot, request.timing); err != nil {
-		return guestexec.ExecSpec{}, err
-	}
+
 	if !e.singleSlot() {
 		// Reset the slot keychain on every job, not only on first provision. Before
 		// provision-once the whole slot was rebuilt per job and this ran each time;
@@ -296,29 +292,31 @@ func (e *runnerExecutor) runnerEnv(slot uint32, callerEnv map[string]string) map
 	return env
 }
 
-// ensureSlotProvisioned provisions a slot once and records it only after a
-// successful setup, so a failed first attempt retries on the next build.
-func (e *runnerExecutor) ensureSlotProvisioned(
-	ctx context.Context,
-	slot uint32,
-	timing *startupTimer,
-) error {
-	e.provisionedSlotsMu.Lock()
-	provisioned := e.provisionedSlots[slot]
-	e.provisionedSlotsMu.Unlock()
-	timing.mark("slot_lookup")
-	if provisioned {
-		return nil
+// warmup runs once before serving requests. Jobs reuse each slot's files.
+func (e *runnerExecutor) warmup(ctx context.Context, timing *startupTimer) error {
+	if e.baseHome == "" {
+		return errMissingHome
 	}
-	if err := e.provisionSlot(ctx, slot, timing); err != nil {
-		return err
+
+	// Reserve part of the readiness window for runner copies.
+	brewCtx, cancel := context.WithTimeout(ctx, brewWarmupTimeout)
+	e.ensureHomebrewRefreshed(brewCtx, timing)
+	cancel()
+
+	for slot := range e.slotCount {
+		if err := ctx.Err(); err != nil {
+			slog.WarnContext(ctx, "guest warmup cancelled", "err", err)
+
+			return fmt.Errorf("guest warmup: %w", err)
+		}
+
+		if err := e.provisionSlot(ctx, slot, timing); err != nil {
+			slog.ErrorContext(ctx, "runner slot preparation failed", "slot", slot, "err", err)
+
+			return fmt.Errorf("prepare runner slot %d: %w", slot, err)
+		}
 	}
-	e.provisionedSlotsMu.Lock()
-	if e.provisionedSlots == nil {
-		e.provisionedSlots = make(map[uint32]bool)
-	}
-	e.provisionedSlots[slot] = true
-	e.provisionedSlotsMu.Unlock()
+
 	return nil
 }
 
@@ -635,9 +633,7 @@ func (e *runnerExecutor) markerPresent() bool {
 }
 
 // refreshHomebrewIndex runs brew update, retrying only on lock contention and
-// writing the marker only after a successful update. A non-lock failure gives up
-// quietly and a persistent lock exhausts the attempts, both leaving no marker so
-// a later job refreshes itself.
+// writing a marker on success. Build tools can refresh after failure.
 func (e *runnerExecutor) refreshHomebrewIndex(ctx context.Context, timing *startupTimer) {
 	for attempt := 1; attempt <= brewRefreshMaxAttempts; attempt++ {
 		output, err := e.runCommand(ctx, "brew", []string{"update", "--quiet"}, nil)
@@ -648,10 +644,17 @@ func (e *runnerExecutor) refreshHomebrewIndex(ctx context.Context, timing *start
 			return
 		}
 		timing.mark("brew_update_failed")
-		if !brewLockContentionPattern.MatchString(output) {
-			return
-		}
-		if attempt == brewRefreshMaxAttempts {
+		if ctx.Err() != nil || !brewLockContentionPattern.MatchString(
+			output,
+		) || attempt == brewRefreshMaxAttempts {
+			slog.WarnContext(
+				ctx,
+				"Homebrew refresh failed during warmup",
+				"attempt",
+				attempt,
+				"err",
+				err,
+			)
 			return
 		}
 		e.sleep(ctx)

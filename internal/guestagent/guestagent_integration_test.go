@@ -179,7 +179,11 @@ func serveGuestAgent(
 ) <-chan error {
 	done := make(chan error, 1)
 	go func() {
-		handler := guestagent.NewHTTPHandler(registry, options)
+		handler, err := guestagent.NewHTTPHandler(ctx, registry, options)
+		if err != nil {
+			done <- err
+			return
+		}
 		done <- guesttransport.Serve(ctx, listener, handler, token)
 	}()
 	return done
