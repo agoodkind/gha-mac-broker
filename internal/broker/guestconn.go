@@ -83,8 +83,13 @@ func (b *Binder) resolveGuest(ctx context.Context, vm *WarmVM) (guestConn, error
 		return b.vm.ExecConn(dialCtx, vm.Name, golden.BakedBinaryPath, guestDialSubcommand)
 	}
 	client := b.dialGuest(ctx, dial, token)
-	if err := b.waitForGuestHello(ctx, client, vm.Name); err != nil {
+	phases, err := b.waitForGuestHello(ctx, client, vm.Name)
+	if err != nil {
 		return nil, err
+	}
+
+	if len(phases) != 0 {
+		slog.InfoContext(ctx, "runner warmup", "vm", vm.Name, "phases_us", phases)
 	}
 
 	vm.guestConn = client
@@ -124,7 +129,11 @@ func (b *Binder) readGuestToken(ctx context.Context, vmName string) (string, err
 
 // waitForGuestHello polls the guest agent until Hello answers or the readiness
 // window elapses. A protocol mismatch is terminal and returns immediately.
-func (b *Binder) waitForGuestHello(ctx context.Context, client guestConn, vmName string) error {
+func (b *Binder) waitForGuestHello(
+	ctx context.Context,
+	client guestConn,
+	vmName string,
+) (map[string]int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, readinessTimeout)
 	defer cancel()
 	ticker := time.NewTicker(readinessInterval)
@@ -134,7 +143,7 @@ func (b *Binder) waitForGuestHello(ctx context.Context, client guestConn, vmName
 		response, err := client.Hello(ctx)
 		if err == nil {
 			if response.GetProtocolMajor() != hostProtocolMajor {
-				return fmt.Errorf(
+				return nil, fmt.Errorf(
 					"broker: guest %s speaks protocol %d, want %d",
 					vmName,
 					response.GetProtocolMajor(),
@@ -142,7 +151,7 @@ func (b *Binder) waitForGuestHello(ctx context.Context, client guestConn, vmName
 				)
 			}
 
-			return nil
+			return response.GetWarmupUs(), nil
 		}
 
 		select {
@@ -156,7 +165,7 @@ func (b *Binder) waitForGuestHello(ctx context.Context, client guestConn, vmName
 				vmName,
 			)
 
-			return fmt.Errorf("broker: waiting for guest hello on %s: %w", vmName, ctx.Err())
+			return nil, fmt.Errorf("broker: waiting for guest hello on %s: %w", vmName, ctx.Err())
 		case <-ticker.C:
 		}
 	}

@@ -1,8 +1,8 @@
 # Runner Slots
 
-Each virtual machine runs `jobs_per_vm` runner slots. Each slot is a persistent GitHub self-hosted runner with a fixed `HOME` at `slot-home-<n>`. The broker provisions each slot on first use and reuses it across jobs. This follows GitHub's [persistent self-hosted runner model](https://docs.github.com/en/actions/reference/runners/self-hosted-runners) with multiple runners on one host.
+Each VM prepares `jobs_per_vm` runner slots during warmup. Jobs reuse runner files and temporary directories within each slot. GitHub issues a fresh registration for every job.
 
-Each slot uses distinct, fixed `HOME` and `TMPDIR` paths that are set on first use and never shared with another slot. The fixed paths isolate concurrent jobs while preserving each slot's state across jobs.
+A single slot uses the login user's home for signing. On VMs with multiple slots, each slot uses a separate `HOME` and `TMPDIR`. The guest agent resets each slot's signing keychain before every launch.
 
 The whole virtual machine is the reset boundary. Recycling after `MaxBind`, `MaxAge`, or a `jobs_per_vm` change re-clones the virtual machine from the golden image and wipes all slot state. The broker does not reset slots between jobs.
 

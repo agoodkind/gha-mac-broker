@@ -276,7 +276,7 @@ func TestBuildMultiSlotUsesIsolatedSlotHome(t *testing.T) {
 	}
 }
 
-func TestBuildSingleSlotClonesRunnerWithoutSlotHomeOrKeychain(t *testing.T) {
+func TestWarmupSingleSlotClonesRunnerWithoutSlotHomeOrKeychain(t *testing.T) {
 	baseHome := t.TempDir()
 	writeGoldenRunner(t, baseHome)
 	if err := os.WriteFile(
@@ -288,11 +288,8 @@ func TestBuildSingleSlotClonesRunnerWithoutSlotHomeOrKeychain(t *testing.T) {
 	}
 	executor, stub := newTestExecutor(t, baseHome, 1)
 
-	if _, err := executor.Build(
-		context.Background(),
-		JobRequest{ExecutionID: "exec-single", Slot: 0, JitConfig: "jit"},
-	); err != nil {
-		t.Fatalf("Build: %v", err)
+	if err := executor.warmup(t.Context(), nil); err != nil {
+		t.Fatal(err)
 	}
 
 	runnerHome := filepath.Join(baseHome, "actions-runner-0")
@@ -350,6 +347,13 @@ func TestBuildMultiSlotProvisionsSlotHomeAndKeychain(t *testing.T) {
 		t.Fatalf("create .swiftpm: %v", err)
 	}
 	executor, stub := newTestExecutor(t, baseHome, 2)
+
+	if err := executor.warmup(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if stub.count("security") != 0 {
+		t.Fatal("warmup changed a signing keychain")
+	}
 
 	if _, err := executor.Build(
 		context.Background(),
@@ -425,20 +429,26 @@ func TestBuildMultiSlotProvisionsSlotHomeAndKeychain(t *testing.T) {
 	}
 }
 
-func TestBuildProvisionsSlotOnceAcrossJobs(t *testing.T) {
+func TestJobsReuseWarmSlotsAndResetKeychains(t *testing.T) {
 	baseHome := t.TempDir()
 	writeGoldenRunner(t, baseHome)
 	executor, stub := newTestExecutor(t, baseHome, 2)
-	request := JobRequest{ExecutionID: "exec-10", Slot: 4, JitConfig: "jit"}
+	if err := executor.warmup(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.count("cp"); got != 2 {
+		t.Fatalf("runner copies before first job = %d, want 2", got)
+	}
+	request := JobRequest{ExecutionID: "exec-10", Slot: 1, JitConfig: "jit"}
 
 	if _, err := executor.Build(context.Background(), request); err != nil {
 		t.Fatalf("first Build: %v", err)
 	}
 	firstCPCount := stub.count("cp")
 	firstSecurityCount := stub.count("security")
-	if firstCPCount == 0 || firstSecurityCount == 0 {
+	if firstCPCount != 2 || firstSecurityCount == 0 {
 		t.Fatalf(
-			"first Build command counts: cp = %d, security = %d, want provisioning commands",
+			"first Build command counts: cp = %d, security = %d, want two cached runner copies and a keychain reset",
 			firstCPCount,
 			firstSecurityCount,
 		)
@@ -473,7 +483,10 @@ func TestBuildPreservesPopulatedSlotHomeAcrossJobs(t *testing.T) {
 	baseHome := t.TempDir()
 	writeGoldenRunner(t, baseHome)
 	executor, _ := newTestExecutor(t, baseHome, 2)
-	request := JobRequest{ExecutionID: "exec-12", Slot: 5, JitConfig: "jit"}
+	if err := executor.warmup(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	request := JobRequest{ExecutionID: "exec-12", Slot: 1, JitConfig: "jit"}
 
 	if _, err := executor.Build(context.Background(), request); err != nil {
 		t.Fatalf("first Build: %v", err)

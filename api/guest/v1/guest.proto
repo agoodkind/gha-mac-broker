@@ -22,6 +22,8 @@ message HelloResponse {
   repeated string capabilities = 4;
   repeated SlotInfo slots = 5;
   string golden_fingerprint = 6;
+  // VM preparation time in microseconds, accumulated across runner slots.
+  map<string, int64> warmup_us = 7;
 }
 
 message SlotInfo {

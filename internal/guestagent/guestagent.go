@@ -52,6 +52,7 @@ type Options struct {
 
 // Handler implements GuestAgentService over a guest execution registry.
 type Handler struct {
+	warmupUs          map[string]int64
 	now               func() time.Time
 	registry          *guestexec.Registry
 	slotCount         uint32
@@ -97,6 +98,7 @@ func New(registry *guestexec.Registry, options Options) *Handler {
 		specBuilder = newRunnerExecutor(slotCount)
 	}
 	return &Handler{
+		warmupUs:          nil,
 		now:               clock.System().Now,
 		registry:          registry,
 		slotCount:         slotCount,
@@ -124,13 +126,42 @@ func (handler *Handler) slotLock(slot uint32) *sync.Mutex {
 	return lock
 }
 
-// NewHTTPHandler mounts a guest-agent service on the generated ConnectRPC path.
-func NewHTTPHandler(registry *guestexec.Registry, options Options) http.Handler {
+// NewHTTPHandler prepares runner slots before accepting any requests.
+//
+// Startup fails if a slot cannot prepare its runner directory.
+//
+// Example: one slot uses actions-runner-0 and tmp-0 inside the VM.
+func NewHTTPHandler(ctx context.Context, registry *guestexec.Registry, options Options) (
+	http.Handler,
+	error,
+) {
+	handler := New(registry, options)
+	if err := handler.warmup(ctx); err != nil {
+		return nil, err
+	}
+
 	mux := http.NewServeMux()
 	server := connect.NewServer()
-	guestprotoconnect.RegisterGuestAgentServiceHandler(server, New(registry, options))
+	guestprotoconnect.RegisterGuestAgentServiceHandler(server, handler)
 	connecthttp.Mount(mux, server, connecthttp.WithReadMaxBytes(0))
-	return mux
+
+	return mux, nil
+}
+
+func (handler *Handler) warmup(ctx context.Context) error {
+	executor, ok := handler.specBuilder.(*runnerExecutor)
+	if !ok {
+		return nil
+	}
+
+	timing := newStartupTimer(handler.now)
+	if err := executor.warmup(ctx, timing); err != nil {
+		return err
+	}
+
+	handler.warmupUs = timing.phases
+
+	return nil
 }
 
 // Hello returns agent metadata and the current configured slot snapshot.
@@ -149,6 +180,7 @@ func (handler *Handler) Hello(
 			capabilityCancelJob,
 		},
 		Slots:             handler.slots(),
+		WarmupUs:          handler.warmupUs,
 		GoldenFingerprint: handler.goldenFingerprint,
 	}
 	return response, nil
@@ -161,12 +193,7 @@ func (handler *Handler) RunJob(
 	ctx context.Context,
 	request *guestproto.RunJobRequest,
 ) (*guestproto.RunJobResponse, error) {
-	timing := &startupTimer{
-		now:     handler.now,
-		start:   handler.now(),
-		elapsed: 0,
-		phases:  make(map[string]int64),
-	}
+	timing := newStartupTimer(handler.now)
 	jobRequest := JobRequest{
 		timing:      timing,
 		ExecutionID: request.GetExecutionId(),
@@ -175,18 +202,11 @@ func (handler *Handler) RunJob(
 		JitConfig:   request.GetJitConfig(),
 		Env:         copyEnvironment(request.GetEnv()),
 	}
-	// Serialize admission, prep, and start per slot for the whole critical section,
-	// so two concurrent RunJobs for the same slot cannot both pass admission and
-	// both run destructive prepareSlot before either records the execution. The
-	// lock is released on every return path, and never held across the job run.
+	// Serialize admission and launch to prevent concurrent slot reuse.
 	slotLock := handler.slotLock(jobRequest.Slot)
 	slotLock.Lock()
 	defer slotLock.Unlock()
-	// Peek admission before any destructive per-slot prep. Build runs prepareSlot,
-	// which rm -rf's and re-clones the slot's runner dir, HOME, and keychain, so an
-	// idempotent retry of a live execution or a job routed to a busy slot must be
-	// rejected here rather than wiping a co-tenant runner out from under it. The
-	// authoritative admission still happens under the registry lock at Register.
+	// Reject duplicate and busy requests before changing a slot's keychain.
 	admission, admitErr := handler.registry.CheckAdmission(guestexec.ExecSpec{
 		ExecutionID: jobRequest.ExecutionID,
 		Slot:        jobRequest.Slot,
