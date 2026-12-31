@@ -38,6 +38,7 @@ const pullRequestCancelTimeout = 60 * time.Second
 
 // pooler is the subset of runnerpool.Pool used by the server.
 type pooler interface {
+	PrepareRunner(repo string, runID int64, expires time.Time)
 	Enqueue(ctx context.Context, job runnerpool.Job) error
 	Ready() bool
 	Snapshot() runnerpool.Snapshot
@@ -742,11 +743,8 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// /capacity is intentionally public. It returns only a coarse availability
-	// boolean and takes no action, so any consumer can probe it with no per-repo
-	// secret, which lets swift-makefile route every consumer to the pool from one
-	// place. The webhook that actually provisions runners stays HMAC-guarded, and
-	// /status stays bearer-guarded because it exposes worker internals.
+	// Public probes only report capacity. Authenticated reservations can
+	// prepare a registration, but only a queued job starts the runner.
 	repo := r.URL.Query().Get("repo")
 	runID := parseRunID(r.URL.Query().Get("run_id"))
 	macos := r.URL.Query().Get("os")

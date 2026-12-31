@@ -8,11 +8,15 @@ The pool keeps `runner_count` Tart virtual machines booted from the golden image
 
 During warmup, the guest agent attempts a Homebrew update once per boot and prepares a runner directory for each slot. A failed update leaves Homebrew's refresh marker absent. If a runner copy fails, the VM cannot report ready.
 
-The broker requests a fresh GitHub registration for each job. The guest agent launches a runner with that registration. Restarting the broker lets it reconnect to running VMs.
+The guest agent starts a runner only after the broker assigns a queued job to a slot. Restarting the broker lets it reconnect to running VMs.
 
 ## Capacity and Control
 
-`GET /capacity` reports whether the pool can serve the next job immediately. The endpoint returns `pool.Ready()`, and `Ready` is true only when idle slots exceed queued jobs, so queued work already accepted by the broker consumes capacity before a new caller routes to the pool.
+`GET /capacity` reports available capacity after accounting for queued jobs and reservations. When an authenticated request reserves capacity for a repository and workflow run, the broker starts registering a single-use GitHub runner in the background. A public probe cannot start registration.
+
+The first matching job uses the prepared registration. If preparation fails or the reservation expires before dispatch, the broker registers a runner on demand. The broker removes unused registrations from GitHub on expiry or shutdown.
+
+In the `runner startup` log, `jit_prepared` indicates whether the job used a reservation. The `jit_us` field measures how long dispatch waited for registration. The `runner registration prepared` log records the full preparation time in microseconds.
 
 `GET /status` exposes the full pool snapshot and worker rows, so it requires the configured bearer token. `POST /webhook` accepts GitHub `workflow_job` deliveries only after the HMAC signature verifies, then enqueues matching queued jobs and cancels matching cancelled or skipped jobs.
 

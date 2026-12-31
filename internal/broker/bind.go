@@ -80,12 +80,18 @@ func (binding SlotBinding) HasJobMetadata() bool {
 // New builds a Binder from its collaborators.
 func New(cfg *config.Config, gh *ghapp.Client, vm *tart.Tart) *Binder {
 	binder := &Binder{
-		cfgMu:        sync.RWMutex{},
-		cfg:          cfg,
-		gh:           gh,
-		vm:           vm,
-		goldenMu:     sync.Mutex{},
-		goldenCalls:  make(map[string]*goldenCall),
+		cfgMu:       sync.RWMutex{},
+		cfg:         cfg,
+		gh:          gh,
+		vm:          vm,
+		goldenMu:    sync.Mutex{},
+		goldenCalls: make(map[string]*goldenCall),
+		registrations: registrationPool{
+			mu:      sync.Mutex{},
+			pending: make(map[runKey]*registration),
+			workers: sync.WaitGroup{},
+			closed:  false,
+		},
 		ensureGolden: nil,
 		dialGuest:    nil,
 		guestFor:     nil,
@@ -278,7 +284,7 @@ func (b *Binder) RunJob(
 	}
 
 	jitStart := clock.System().Now()
-	jit, err := b.generateJIT(ctx, owner, repoName, runnerName)
+	jit, prepared, err := b.registrationForJob(ctx, owner, repoName, runnerName, runID)
 	jitDuration := time.Since(jitStart)
 	if err != nil {
 		return err
@@ -331,7 +337,7 @@ func (b *Binder) RunJob(
 		return fmt.Errorf("broker: dispatch job on %s: %w", vm.Name, err)
 	}
 
-	logRunnerStartup(ctx, request, response, jitDuration, dispatchDuration)
+	logRunnerStartup(ctx, request, response, jitDuration, dispatchDuration, prepared)
 	switch response.GetOutcome() {
 	case guestproto.RunJobResponse_ACCEPTED,
 		guestproto.RunJobResponse_ALREADY_RUNNING,
